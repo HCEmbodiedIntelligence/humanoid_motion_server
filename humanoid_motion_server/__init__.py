@@ -1,3 +1,5 @@
-"""humanoid_motion_server package powered by Pinocchio kinematics and IK."""
+"""Humanoid Motion Server Python compatibility package (ServoJServer + C++17 bindings)."""
 
-__version__ = '0.2.0'
+from .servo_j import ServoJServer
+
+__all__ = ["ServoJServer"]
