@@ -1,5 +1,6 @@
 #include "humanoid_motion_server/ownership_wire.hpp"
 
+#include <charconv>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -63,30 +64,45 @@ std::vector<std::string> split_char(const std::string& input, char delim) {
 
 }  // namespace
 
-std::optional<OwnershipToken> parse_ownership_token(const std::string& key) {
-  const auto parts = split_char(key, ':');
-  if (parts.size() != 4 || parts[0] != "hc1" || parts[1].empty()) {
-    return std::nullopt;
+std::string OwnershipToken::key() const {
+  if (controller_instance.empty()) {
+    return "hc1:" + session + ":" + std::to_string(epoch) + ":" + source;
   }
-  if (parts[3] != "vr" && parts[3] != "motion") {
-    return std::nullopt;
-  }
-  try {
-    std::size_t parsed = 0;
-    const int64_t epoch = std::stoll(parts[2], &parsed);
-    if (parsed != parts[2].size() || epoch < 0) {
-      return std::nullopt;
-    }
-    return OwnershipToken{parts[1], epoch, parts[3]};
-  } catch (const std::exception&) {
-    return std::nullopt;
-  }
+  return "hc1:" + controller_instance + ":" + session + ":" +
+         std::to_string(epoch) + ":" + source + ":" + intervention_id;
 }
 
-OwnershipWire::OwnershipWire(std::string participant, double permit_timeout_sec)
+std::optional<OwnershipToken> parse_ownership_token(const std::string& key) {
+  const auto fields = split_char(key, ':');
+  const bool bound = fields.size() == 6;
+  if ((!bound && fields.size() != 4) || fields[0] != "hc1") return std::nullopt;
+
+  OwnershipToken token;
+  token.session = fields[bound ? 2 : 1];
+  token.source = fields[bound ? 4 : 3];
+  if (token.session.empty()) return std::nullopt;
+  if (bound) {
+    token.controller_instance = fields[1];
+    token.intervention_id = fields[5];
+    if (token.controller_instance.empty() ||
+        (token.source == "vr") != !token.intervention_id.empty()) return std::nullopt;
+  }
+  if (token.source != "vr" && token.source != "motion" && !(bound && token.source.empty())) {
+    return std::nullopt;
+  }
+  const auto& digits = fields[bound ? 3 : 2];
+  const char* end = digits.data() + digits.size();
+  const auto parsed = std::from_chars(digits.data(), end, token.epoch);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || token.epoch < 0 ||
+      std::to_string(token.epoch) != digits) return std::nullopt;
+  return token;
+}
+
+OwnershipWire::OwnershipWire(std::string participant, double permit_timeout_sec, bool standalone)
     : participant_(std::move(participant)),
       instance_id_(participant_ + "-" + generate_uuid_hex()),
-      permit_timeout_sec_(permit_timeout_sec) {}
+      permit_timeout_sec_(permit_timeout_sec),
+      standalone_(standalone) {}
 
 PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
                                             int64_t stamp_ns,
@@ -97,65 +113,61 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
   if (frame_id.empty()) {
     return res;
   }
-  // Stamp freshness check (tolerates zero stamp only in synthetic unit tests)
-  if (stamp_ns > 0 && now_ros_ns > 0) {
-    const double age_s = static_cast<double>(now_ros_ns - stamp_ns) * 1e-9;
-    if (age_s < -0.1 || age_s > 0.5) {
-      return res;
-    }
-    if (stamp_ns < last_permit_stamp_ns_) {
-      return res;
-    }
-    last_permit_stamp_ns_ = stamp_ns;
-  }
+  const double age_s = static_cast<double>(now_ros_ns - stamp_ns) * 1e-9;
+  if (stamp_ns > 0 && now_ros_ns > 0 &&
+      (age_s < -0.1 || age_s > 0.5 || stamp_ns < last_permit_stamp_ns_)) return res;
 
-  // Case 1: DAgger hc1 permit format: "<token>#<phase>#<peer0>#<peer1>"
   if (frame_id.rfind("hc1:", 0) == 0) {
     const auto parts = split_char(frame_id, '#');
-    if (parts.size() != 4) {
-      return res;
-    }
+    if (parts.size() != 4) return res;
     const auto parsed = parse_ownership_token(parts[0]);
-    const std::string& phase = parts[1];
-    if (!parsed.has_value() ||
-        (phase != "revoke" && phase != "grant" && phase != "off")) {
-      return res;
+    const auto& phase = parts[1];
+    if (!parsed || (phase != "revoke" && phase != "grant" && phase != "off")) return res;
+    const bool bound = !parsed->controller_instance.empty();
+    const bool was_bound = token_ && !token_->controller_instance.empty();
+    if (!bound && (!standalone_ || was_bound)) return res;
+    if (bound) {
+      if (parts[2] != instance_id_ || stamp_ns <= last_permit_stamp_ns_ ||
+          stamp_ns <= 0 || age_s < -0.05 || age_s > 0.3) return res;
+      const bool same = was_bound && *parsed == *token_;
+      if (phase == "grant") {
+        // A grant acknowledges exactly the preceding revoke, including the
+        // controller, session and intervention that acquired this epoch.
+        if (!same || phase_ == "off" || parsed->source.empty()) return res;
+      } else if (was_bound) {
+        if (same) {
+          if (phase != phase_) return res;
+        } else if (parsed->controller_instance == token_->controller_instance) {
+          if (parsed->epoch <= token_->epoch) return res;
+        } else if (phase != "revoke" || (dagger_active_ && has_fresh_permit(now_mono_sec))) {
+          // On controller restart, wait for the old lease to end. A new
+          // controller must establish its own epoch through a revoke.
+          return res;
+        }
+      }
+      if (phase == "off" && !parsed->source.empty()) return res;
     }
-
-    const bool changed = (!token_.has_value() || *token_ != *parsed ||
-                          phase_ != phase || !dagger_active_);
+    const bool ready = phase == "grant" && feedback_fresh;
+    const bool changed = !token_ || *token_ != *parsed || phase_ != phase || ready != grant_ready_;
+    grant_ready_ = ready;
     res.accepted = true;
+    last_permit_stamp_ns_ = stamp_ns;
     last_permit_mono_sec_ = now_mono_sec;
     last_permit_raw_ = frame_id;
-
-    if (phase == "off") {
-      dagger_active_ = false;
-      token_.reset();
-      phase_.clear();
-      active_source_ = "motion";
-      cutoff_ns_ = stamp_ns > 0 ? stamp_ns : now_ros_ns;
-      res.should_reset = true;
-      res.should_send_ack = true;
-      res.ack_success = true;
-      return res;
-    }
-
-    dagger_active_ = true;
-    token_ = parsed;
-    phase_ = phase;
-    active_source_ = parsed->source;
+    dagger_active_ = phase != "off";
+    active_source_ = dagger_active_ ? parsed->source : "motion";
+    // Keep the modern OFF token as an epoch fence and for the acknowledgement.
+    token_ = (bound || dagger_active_) ? parsed : std::nullopt;
+    phase_ = token_ ? phase : "";
     if (changed) {
       cutoff_ns_ = stamp_ns > 0 ? stamp_ns : now_ros_ns;
-      if (phase == "revoke") {
-        res.should_reset = true;
-      }
-      res.should_send_ack = true;
-      if (phase == "grant" && !feedback_fresh) {
-        res.ack_success = false;
-        res.ack_reason = "joint feedback stale";
-      } else {
-        res.ack_success = true;
-      }
+      res.should_reset = true;
+    }
+    // Re-ack a bound permit even if the first ACK was lost.
+    res.should_send_ack = bound || changed;
+    if (phase == "grant" && !feedback_fresh) {
+      res.ack_success = false;
+      res.ack_reason = "joint feedback stale";
     }
     return res;
   }
@@ -175,6 +187,7 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
   }
 
   res.accepted = true;
+  last_permit_stamp_ns_ = stamp_ns;
   last_permit_mono_sec_ = now_mono_sec;
   if (frame_id != last_permit_raw_) {
     last_permit_raw_ = frame_id;
@@ -192,18 +205,20 @@ bool OwnershipWire::has_fresh_permit(double now_mono_sec) const {
 bool OwnershipWire::channel_permitted(bool is_vr_channel,
                                       double now_mono_sec) const {
   if (dagger_active_) {
-    if (!has_fresh_permit(now_mono_sec) || phase_ != "grant" || !token_.has_value()) {
+    if (!grant_ready_ || !has_fresh_permit(now_mono_sec) || phase_ != "grant" || !token_.has_value()) {
       return false;
     }
     return is_vr_channel ? (token_->source == "vr") : (token_->source == "motion");
   }
   if (!has_fresh_permit(now_mono_sec)) {
-    // Before any permit ever arrives (standalone launch without middleware), allow motion channels.
+    // A standalone node can run without a permit publisher.
     if (last_permit_raw_.empty()) {
-      return true;
+      return standalone_;
     }
     return false;
   }
+  // OFF closes both outputs until an ordinary permit is issued.
+  if (phase_ == "off" && last_permit_raw_.rfind("hc1:", 0) == 0) return false;
   return is_vr_channel ? (active_source_ == "vr") : (active_source_ == "motion");
 }
 
@@ -228,6 +243,15 @@ std::string OwnershipWire::format_ack_json(int64_t now_ros_ns,
   }
   oss << "}";
   return oss.str();
+}
+
+std::string OwnershipWire::heartbeat_ack(int64_t now_ros_ns, double now_mono_sec, bool feedback_fresh) {
+  const bool grant = dagger_active_ && phase_ == "grant";
+  const bool expired = grant && !has_fresh_permit(now_mono_sec);
+  if (grant && (!feedback_fresh || expired)) grant_ready_ = false;
+  const bool ok = !grant || grant_ready_;
+  const std::string reason = ok ? "" : (expired ? "permission expired" : "grant requires fresh joint feedback");
+  return format_ack_json(now_ros_ns, ok, reason, dagger_active_);
 }
 
 std::string OwnershipWire::wrap_owned_frame_id(const std::string& base_frame) const {

@@ -111,7 +111,7 @@ HumanoidMotionControlNode::HumanoidMotionControlNode(
       get_double_param("collision_ignore_graph_distance", 2.0));
   const double hb_timeout =
       std::clamp(get_double_param("peer_heartbeat_timeout_sec", 1.0), 0.3, 5.0);
-  ownership_ = OwnershipWire("motion", hb_timeout);
+  ownership_ = OwnershipWire("motion", hb_timeout, robot_api_file_.empty());
 
   // Load robot API mapping if present
   if (!robot_api_file_.empty() && std::filesystem::is_regular_file(robot_api_file_)) {
@@ -507,7 +507,7 @@ bool HumanoidMotionControlNode::stamp_acceptable_locked(
     const builtin_interfaces::msg::Time& stamp) {
   const int64_t stamp_ns = stamp_to_ns(stamp);
   if (stamp_ns <= 0) {
-    return true;  // Allow zero-stamped local unit-test messages
+    return !ownership_.dagger_active();  // Owned inputs must follow the handover cutoff.
   }
   const int64_t now_ns = this->get_clock()->now().nanoseconds();
   const double age_s = static_cast<double>(now_ns - stamp_ns) * 1e-9;
@@ -615,9 +615,7 @@ void HumanoidMotionControlNode::on_heartbeat() {
     const int64_t now_ros = this->get_clock()->now().nanoseconds();
     const bool fb_fresh =
         have_feedback_ && (now_mono - last_feedback_mono_s_) <= feedback_max_age_s_;
-    const bool ok = !ownership_.dagger_active() || fb_fresh;
-    const std::string reason = ok ? "" : "joint feedback stale";
-    payload = ownership_.format_ack_json(now_ros, ok, reason, false);
+    payload = ownership_.heartbeat_ack(now_ros, now_mono, fb_fresh);
   }
   std_msgs::msg::String msg;
   msg.data = std::move(payload);
@@ -639,6 +637,10 @@ void HumanoidMotionControlNode::on_servo_p(
   const double now_mono = monotonic_seconds();
   if (!ownership_.channel_permitted(ch.is_vr_channel(), now_mono) ||
       !stamp_acceptable_locked(msg->header.stamp)) {
+    return;
+  }
+  if (ownership_.dagger_active() && ch.is_vr_channel() &&
+      msg->header.frame_id != ownership_.wrap_owned_frame_id(ch.base_frame)) {
     return;
   }
   // Ignore lower-priority ServoP while a Move action owns this group.
@@ -722,6 +724,7 @@ void HumanoidMotionControlNode::on_tick() {
   const int nv_free = kinematics_->nv_free();
   Eigen::VectorXd proposed_q = command_q_;
   Eigen::VectorXd proposed_vel = Eigen::VectorXd::Zero(nv_free);
+  std::vector<bool> commanded_cols(static_cast<std::size_t>(nv_free), false);
   bool any_motion_output = false;
   bool any_vr_output = false;
 
@@ -775,6 +778,7 @@ void HumanoidMotionControlNode::on_tick() {
       const auto step_res = task->joint_traj->step(dt_);
       for (std::size_t k = 0; k < task->group_free_indices.size(); ++k) {
         const int col = task->group_free_indices[k];
+        commanded_cols[col] = true;
         const int q_idx = kinematics_->joints()[static_cast<std::size_t>(col)].q_index;
         const double prev_val = command_q_[q_idx];
         proposed_q[q_idx] = step_res.positions[static_cast<Eigen::Index>(k)];
@@ -864,6 +868,7 @@ void HumanoidMotionControlNode::on_tick() {
       for (int col = 0; col < nv_free; ++col) {
         if (ik_active_cols[static_cast<std::size_t>(col)]) {
           const int q_idx = kinematics_->joints()[static_cast<std::size_t>(col)].q_index;
+          commanded_cols[col] = true;
           proposed_q[q_idx] = integrated[q_idx];
           proposed_vel[col] = ik_res.velocity[col];
         }
@@ -891,6 +896,7 @@ void HumanoidMotionControlNode::on_tick() {
       const auto& jname = free_joint_names_[static_cast<std::size_t>(col)];
       auto vit = sj.positions_model.find(jname);
       if (vit == sj.positions_model.end()) continue;
+      commanded_cols[col] = true;
       const int q_idx = kinematics_->joints()[static_cast<std::size_t>(col)].q_index;
       const double cur = command_q_[q_idx];
       const double max_v = velocity_limits_[col];
@@ -944,7 +950,7 @@ void HumanoidMotionControlNode::on_tick() {
 
   command_q_ = proposed_q;
   previous_velocity_ = proposed_vel;
-  publish_command_locked(stamp, any_motion_output, any_vr_output);
+  publish_command_locked(stamp, any_motion_output, any_vr_output, commanded_cols);
 }
 
 void HumanoidMotionControlNode::publish_fk_locked(
@@ -965,7 +971,23 @@ void HumanoidMotionControlNode::publish_fk_locked(
 void HumanoidMotionControlNode::publish_command_locked(
     const builtin_interfaces::msg::Time& stamp,
     bool emit_motion,
-    bool emit_vr) {
+    bool emit_vr,
+    const std::vector<bool>& commanded_cols) {
+  if (ownership_.dagger_active()) {
+    // The final HC gate accepts only the active owner's commands. Uncommanded
+    // joints (including passive axes and independently driven hands) stay out.
+    std::vector<int> cols;
+    for (std::size_t i = 0; i < commanded_cols.size(); ++i) {
+      if (commanded_cols[i]) cols.push_back(static_cast<int>(i));
+    }
+    if (!cols.empty()) {
+      auto owned = build_joint_state_msg(command_q_, cols, stamp, robot_api_.loaded);
+      owned.header.frame_id = ownership_.wrap_owned_frame_id("");
+      owned_command_pub_->publish(owned);
+    }
+    return;
+  }
+
   std::vector<int> all_cols(free_joint_names_.size());
   for (std::size_t i = 0; i < free_joint_names_.size(); ++i) {
     all_cols[i] = static_cast<int>(i);
@@ -981,13 +1003,7 @@ void HumanoidMotionControlNode::publish_command_locked(
     // Public robot_api mode publishes public names on /control/motion/joint_targets;
     // standalone mode publishes model names.
     auto msg = build_joint_state_msg(command_q_, all_cols, stamp, robot_api_.loaded);
-    if (ownership_.dagger_active()) {
-      auto owned = msg;
-      owned.header.frame_id = ownership_.wrap_owned_frame_id("");
-      owned_command_pub_->publish(owned);
-    } else {
-      command_pub_->publish(msg);
-    }
+    command_pub_->publish(msg);
   }
 }
 

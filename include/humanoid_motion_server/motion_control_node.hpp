@@ -97,7 +97,8 @@ class HumanoidMotionControlNode : public rclcpp::Node {
   void publish_fk_locked(const builtin_interfaces::msg::Time& stamp);
   void publish_command_locked(const builtin_interfaces::msg::Time& stamp,
                               bool emit_motion,
-                              bool emit_vr);
+                              bool emit_vr,
+                              const std::vector<bool>& commanded_cols);
   void reset_integrator_locked(const std::string& reason);
   bool stamp_acceptable_locked(const builtin_interfaces::msg::Time& stamp);
   sensor_msgs::msg::JointState build_joint_state_msg(

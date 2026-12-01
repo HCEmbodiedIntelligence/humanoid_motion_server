@@ -11,13 +11,14 @@ struct OwnershipToken {
   int64_t epoch = 0;
   std::string source;  // "vr" or "motion"
 
-  std::string key() const {
-    return "hc1:" + session + ":" + std::to_string(epoch) + ":" + source;
-  }
+  std::string controller_instance;  // Empty for the four-field protocol.
+  std::string intervention_id;      // Present only for a six-field VR owner.
+
+  std::string key() const;
 
   bool operator==(const OwnershipToken& other) const {
-    return session == other.session && epoch == other.epoch &&
-           source == other.source;
+    return controller_instance == other.controller_instance && session == other.session &&
+           epoch == other.epoch && source == other.source && intervention_id == other.intervention_id;
   }
   bool operator!=(const OwnershipToken& other) const {
     return !(*this == other);
@@ -38,13 +39,15 @@ struct PermitUpdateResult {
  * Unified DAgger + legacy permit arbitration state machine for Motion nodes.
  * Handles:
  *  - Legacy permits: "vr:<epoch>" or "motion:<epoch>"
- *  - DAgger permits: "hc1:<session>:<epoch>:<source>#<phase>#<motion_peer>#<teleop_peer>"
+ *  - DAgger permits: "<token>#<phase>#<motion_instance>#<teleop_instance>".
+ *    HC tokens bind the controller, session, epoch, source and intervention.
  *  - 20 Hz /status/control/ack heartbeats and revoke/cutoff fencing.
  */
 class OwnershipWire {
  public:
   explicit OwnershipWire(std::string participant = "motion",
-                         double permit_timeout_sec = 1.0);
+                         double permit_timeout_sec = 1.0,
+                         bool standalone = true);
 
   const std::string& participant() const { return participant_; }
   const std::string& instance_id() const { return instance_id_; }
@@ -70,6 +73,8 @@ class OwnershipWire {
                               const std::string& reason,
                               bool include_token) const;
 
+  std::string heartbeat_ack(int64_t now_ros_ns, double now_mono_sec, bool feedback_fresh);
+
   std::string wrap_owned_frame_id(const std::string& base_frame) const;
 
  private:
@@ -77,7 +82,9 @@ class OwnershipWire {
   std::string instance_id_;
   double permit_timeout_sec_ = 1.0;
 
+  bool standalone_;
   bool dagger_active_ = false;
+  bool grant_ready_ = false;
   std::optional<OwnershipToken> token_;
   std::string phase_;
   std::string active_source_ = "motion";
