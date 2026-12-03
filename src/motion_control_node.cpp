@@ -394,16 +394,33 @@ void HumanoidMotionControlNode::setup_channel(const ChannelConfig& ch) {
   sub_opts.callback_group = cb_group_;
   const auto sensor_qos = rclcpp::SensorDataQoS();
 
+  // The public endpoint defines the recording contract for this group. VR inputs
+  // share its base/tip and axis mapping; they do not get a second ROS channel.
+  const std::string public_endpoint = "/control/motion/" + ch.group + "/" + ch.kind;
+  const bool public_channel = ch.endpoint == public_endpoint;
   if (ch.kind == "servo_p") {
+    if (public_channel) {
+      servo_p_record_pubs_[ch.group] = create_publisher<geometry_msgs::msg::PoseStamped>(
+          "/internal/recording" + ch.endpoint, 10);
+    }
+    const bool recordable = public_channel || (ch.is_vr_channel() &&
+        std::any_of(channels_.begin(), channels_.end(), [&](const auto& other) {
+          return other.endpoint == public_endpoint && other.kind == ch.kind &&
+                 other.group == ch.group && other.base_frame == ch.base_frame && other.tip_frame == ch.tip_frame;
+        }));
     ChannelConfig copy = ch;
     servo_subs_.push_back(
         this->create_subscription<geometry_msgs::msg::PoseStamped>(
             ch.endpoint, sensor_qos,
-            [this, copy](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
-              on_servo_p(msg, copy);
+            [this, copy, recordable](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+              on_servo_p(msg, copy, recordable);
             },
             sub_opts));
   } else if (ch.kind == "servo_j") {
+    if (public_channel) {
+      servo_j_record_pubs_[ch.group] = create_publisher<sensor_msgs::msg::JointState>(
+          "/internal/recording" + ch.endpoint, 10);
+    }
     ChannelConfig copy = ch;
     servo_subs_.push_back(
         this->create_subscription<sensor_msgs::msg::JointState>(
@@ -624,7 +641,7 @@ void HumanoidMotionControlNode::on_heartbeat() {
 
 void HumanoidMotionControlNode::on_servo_p(
     const geometry_msgs::msg::PoseStamped::SharedPtr msg,
-    const ChannelConfig& ch) {
+    const ChannelConfig& ch, bool recordable) {
   const auto& p = msg->pose.position;
   const auto& o = msg->pose.orientation;
   if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
@@ -656,6 +673,7 @@ void HumanoidMotionControlNode::on_servo_p(
     tgt.tip_frame = ch.tip_frame;
     tgt.base_id = kinematics_->frame_id(ch.base_frame);
     tgt.tip_id = kinematics_->frame_id(ch.tip_frame);
+    if (recordable) tgt.pending_record = msg;
     tgt.target.translation = Eigen::Vector3d(p.x, p.y, p.z);
     tgt.target.rotation = hc::v23::quaternion_to_rotation(o.x, o.y, o.z, o.w);
     tgt.received_mono_s = now_mono;
@@ -700,6 +718,14 @@ void HumanoidMotionControlNode::on_servo_j(
   tgt.received_mono_s = now_mono;
   tgt.priority = ch.priority;
   tgt.is_vr = ch.is_vr_channel();
+  if (servo_j_record_pubs_.count(ch.group) &&
+      (ch.is_vr_channel() || ch.endpoint == "/control/motion/" + ch.group + "/servo_j")) {
+    const auto valid_optional = [&](const auto& values) {
+      return values.empty() || (values.size() == msg->name.size() &&
+          std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); }));
+    };
+    if (valid_optional(msg->velocity) && valid_optional(msg->effort)) tgt.pending_record = msg;
+  }
   servo_j_targets_[ch.group] = std::move(tgt);
 }
 
@@ -880,6 +906,8 @@ void HumanoidMotionControlNode::on_tick() {
     }
   }
 
+  std::vector<const ServoJTarget*> joint_owners(static_cast<std::size_t>(nv_free), nullptr);
+  std::vector<std::string> selected_servo_j_records;
   // 6. Process active ServoJ channels for groups not owned by Move or ServoP.
   for (const auto& [gname, indices] : group_indices_) {
     if (groups_owned_by_move.count(gname) > 0 ||
@@ -892,10 +920,13 @@ void HumanoidMotionControlNode::on_tick() {
     if ((now_mono - sj.received_mono_s) > servo_lease_s_) continue;
     if (!ownership_.output_authorized(sj.is_vr, now_mono)) continue;
 
+    bool applied_joint = false;
     for (int col : indices) {
       const auto& jname = free_joint_names_[static_cast<std::size_t>(col)];
       auto vit = sj.positions_model.find(jname);
       if (vit == sj.positions_model.end()) continue;
+      applied_joint = true;
+      joint_owners[col] = &sj;
       commanded_cols[col] = true;
       const int q_idx = kinematics_->joints()[static_cast<std::size_t>(col)].q_index;
       const double cur = command_q_[q_idx];
@@ -908,6 +939,7 @@ void HumanoidMotionControlNode::on_tick() {
       proposed_q[q_idx] = cur + bounded_v * dt_;
       proposed_vel[col] = bounded_v;
     }
+    if (applied_joint && sj.pending_record) selected_servo_j_records.push_back(gname);
     if (sj.is_vr) {
       any_vr_output = true;
     } else {
@@ -951,6 +983,62 @@ void HumanoidMotionControlNode::on_tick() {
   command_q_ = proposed_q;
   previous_velocity_ = proposed_vel;
   publish_command_locked(stamp, any_motion_output, any_vr_output, commanded_cols);
+
+  // A leased request can drive many ticks. Report it once, after a successful
+  // output, even if two successive requests contain identical positions.
+  for (const auto& group : groups_with_servo_p) {
+    auto& sp = servo_p_targets_.at(group);
+    if (!sp.pending_record) continue;
+    const auto& cols = group_indices_.at(group);
+    if (std::any_of(cols.begin(), cols.end(), [&](int col) { return joint_owners[col] != nullptr; })) continue;
+    auto record = *sp.pending_record;
+    sp.pending_record.reset();
+    record.header.frame_id = sp.base_frame;
+    try {
+      servo_p_record_pubs_.at(group)->publish(record);
+    } catch (const rclcpp::exceptions::RCLError& e) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "ServoP recording: %s", e.what());
+    }
+  }
+  for (const auto& group : selected_servo_j_records) {
+    auto& sj = servo_j_targets_.at(group);
+    const auto& input = *sj.pending_record;
+    sensor_msgs::msg::JointState record;
+    record.header = input.header;
+    if (sj.is_vr && record.header.frame_id.rfind("hc1:", 0) == 0) {
+      const auto separator = record.header.frame_id.find('#');
+      record.header.frame_id = separator == std::string::npos ? "" : record.header.frame_id.substr(separator + 1);
+    }
+    std::set<std::string> recorded_names;
+    for (std::size_t i = 0; i < input.name.size(); ++i) {
+      std::string model;
+      double model_position;
+      if (!robot_api_.to_model(input.name[i], input.position[i], model, model_position)) continue;
+      const auto col = free_name_to_col_.find(model);
+      if (col == free_name_to_col_.end() || joint_owners[col->second] != &sj) continue;
+      if (!recorded_names.insert(model).second) {
+        record.name.clear();  // Ambiguous axis aliases are not replayable.
+        break;
+      }
+      const bool model_input = robot_api_.loaded && !robot_api_.by_public.count(input.name[i]);
+      const auto* mapping = model_input ? &robot_api_.by_model.at(model) : nullptr;
+      record.name.push_back(mapping ? mapping->public_name : input.name[i]);
+      record.position.push_back(mapping ? (model_position - mapping->offset) / mapping->scale : input.position[i]);
+      if (input.velocity.size() == input.name.size()) {
+        record.velocity.push_back(mapping ? input.velocity[i] / mapping->scale : input.velocity[i]);
+      }
+      if (input.effort.size() == input.name.size()) {
+        record.effort.push_back(mapping ? input.effort[i] * mapping->scale : input.effort[i]);
+      }
+    }
+    if (record.name.empty()) continue;
+    sj.pending_record.reset();
+    try {
+      servo_j_record_pubs_.at(group)->publish(record);
+    } catch (const rclcpp::exceptions::RCLError& e) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "ServoJ recording: %s", e.what());
+    }
+  }
 }
 
 void HumanoidMotionControlNode::publish_fk_locked(

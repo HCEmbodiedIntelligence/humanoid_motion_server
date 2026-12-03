@@ -43,6 +43,7 @@ class HumanoidMotionControlNode : public rclcpp::Node {
     pinocchio::FrameIndex base_id = 0;
     pinocchio::FrameIndex tip_id = 0;
     hc::v23::TargetTransform target;
+    geometry_msgs::msg::PoseStamped::ConstSharedPtr pending_record;
     double received_mono_s = -1e9;
     int priority = 0;
     bool is_vr = false;
@@ -50,6 +51,7 @@ class HumanoidMotionControlNode : public rclcpp::Node {
 
   struct ServoJTarget {
     std::unordered_map<std::string, double> positions_model;
+    sensor_msgs::msg::JointState::ConstSharedPtr pending_record;
     double received_mono_s = -1e9;
     int priority = 0;
     bool is_vr = false;
@@ -88,7 +90,7 @@ class HumanoidMotionControlNode : public rclcpp::Node {
   void on_joint_state(const sensor_msgs::msg::JointState::SharedPtr msg);
   void on_permit(const std_msgs::msg::Header::SharedPtr msg);
   void on_servo_p(const geometry_msgs::msg::PoseStamped::SharedPtr msg,
-                  const ChannelConfig& ch);
+                  const ChannelConfig& ch, bool recordable);
   void on_servo_j(const sensor_msgs::msg::JointState::SharedPtr msg,
                   const ChannelConfig& ch);
   void on_heartbeat();
@@ -190,6 +192,8 @@ class HumanoidMotionControlNode : public rclcpp::Node {
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr state_sub_;
   rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr permit_sub_;
   std::unordered_map<std::string, FkPublisherEntry> fk_pubs_;
+  std::unordered_map<std::string, rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr> servo_p_record_pubs_;
+  std::unordered_map<std::string, rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr> servo_j_record_pubs_;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> servo_subs_;
   std::vector<rclcpp_action::ServerBase::SharedPtr> action_servers_;
   rclcpp::TimerBase::SharedPtr tick_timer_;

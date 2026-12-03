@@ -153,7 +153,7 @@ def test_servo_j_server_api_and_fault_transitions():
     assert received_commands == [("left_arm", "dummy_msg")]
 
 
-def test_cpp_motion_node_fk_servop_and_dagger_heartbeat():
+def test_cpp_motion_node_fk_servop_and_dagger_heartbeat(tmp_path):
     """Spawn the real C++17 humanoid_motion_control_node and verify FK, DAgger ack, ServoP."""
     import rclpy
     from geometry_msgs.msg import PoseStamped
@@ -163,7 +163,16 @@ def test_cpp_motion_node_fk_servop_and_dagger_heartbeat():
 
     binary = _find_motion_binary()
     params_file = PKG_ROOT / "config" / "motion_control.yaml"
-    channels_file = PKG_ROOT / "config" / "channels.yaml"
+    import yaml
+    channels = yaml.safe_load((PKG_ROOT / "config" / "channels.yaml").read_text())
+    arm_topic = "/control/motion/left_arm"
+    vr_pose_topic = "/internal/vr/left_arm/servo_p"
+    for endpoint, kind in ((arm_topic + "/servo_p", "servo_p"), (arm_topic + "/servo_j", "servo_j"),
+                           (vr_pose_topic, "servo_p")):
+        channels["channels"].append(dict(name=endpoint, endpoint=endpoint, kind=kind,
+                                         group="left_arm", base_frame="base_link", tip_frame="left_tool0"))
+    channels_file = tmp_path / "channels.yaml"
+    channels_file.write_text(yaml.safe_dump(channels))
     tools_file = PKG_ROOT / "config" / "tools.yaml"
     urdf_file = PKG_ROOT / "urdf" / "test_humanoid.urdf"
 
@@ -225,7 +234,14 @@ def test_cpp_motion_node_fk_servop_and_dagger_heartbeat():
 
         joint_pub = client.create_publisher(JointState, "/hc_teleop/joint_states", 10)
         permit_pub = client.create_publisher(Header, "/control/motion/permit", 10)
-        servo_pub = client.create_publisher(PoseStamped, "/teleop/servo_p", 10)
+        servo_pub = client.create_publisher(PoseStamped, arm_topic + "/servo_p", 10)
+        vr_pose_pub = client.create_publisher(PoseStamped, vr_pose_topic, 10)
+        servo_j_pub = client.create_publisher(JointState, arm_topic + "/servo_j", 10)
+        selected_poses, selected_joints = [], []
+        client.create_subscription(PoseStamped, "/internal/recording" + arm_topic + "/servo_p",
+                                   selected_poses.append, 20)
+        client.create_subscription(JointState, "/internal/recording" + arm_topic + "/servo_j",
+                                   selected_joints.append, 20)
 
         joint_names = [
             "torso_yaw",
@@ -274,6 +290,54 @@ def test_cpp_motion_node_fk_servop_and_dagger_heartbeat():
 
         assert len(cmd_msgs) > 0, "Expected standalone ServoP joint targets on /hc_teleop/joint_cmd"
         assert all(math.isfinite(p) for p in cmd_msgs[-1].position)
+
+        def spin_for(seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                publish_js()
+                rclpy.spin_once(client, timeout_sec=.01)
+
+        spin_for(.25)
+        assert selected_poses and not selected_joints  # IK output never becomes a ServoJ input.
+        selected_poses.clear()
+        target.header.stamp = client.get_clock().now().to_msg()
+        vr_pose_pub.publish(target)
+        spin_for(.18)
+        assert len(selected_poses) == 1
+        assert selected_poses[0] == target
+
+        # Wrong-group input has no applied axis. A fresh P for this group
+        # suppresses a competing J even though both reach their ROS callbacks.
+        candidate = JointState(name=["right_elbow"], position=[-.3])
+        candidate.header.stamp = client.get_clock().now().to_msg()
+        servo_j_pub.publish(candidate)
+        spin_for(.15)
+        assert not selected_joints
+
+        candidate.name = ["left_elbow"]
+        target.header.stamp = client.get_clock().now().to_msg()
+        servo_pub.publish(target)
+        spin_for(.025)
+        candidate.header.stamp = client.get_clock().now().to_msg()
+        servo_j_pub.publish(candidate)
+        # Supersede the J while the P lease is still fresh.
+        candidate.name = ["right_elbow"]
+        servo_j_pub.publish(candidate)
+        spin_for(.18)
+        assert not selected_joints
+
+        # The next request with the same target is a distinct event; repeated
+        # control-loop ticks inside either lease do not duplicate the sample.
+        candidate.name = ["left_elbow", "left_shoulder_pitch"]
+        candidate.position = [-.3, .1]
+        candidate.velocity = [.01, .02]
+        candidate.effort = [.03, .04]
+        for index in range(2):
+            candidate.header.stamp = client.get_clock().now().to_msg()
+            servo_j_pub.publish(candidate)
+            spin_for(.15)
+            assert len(selected_joints) == index + 1
+            assert selected_joints[-1] == candidate
 
         # 2. DAgger permit grant routes ServoP to /internal/control/joint_targets wrapped with token
         token = "hc1:sess-test:1:motion"
