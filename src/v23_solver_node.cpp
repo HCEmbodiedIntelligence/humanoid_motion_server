@@ -1411,6 +1411,20 @@ class ControllerV23Node : public rclcpp::Node {
     if (py_homing_) {
       if (!py_collision_blocked_ && (now_mono - py_state_mono_ <= 0.25) &&
           !py_aux_targets_.empty()) {
+        latched_arm_right_.clear();
+        for (const auto& jn : peer.right_arm_joints) {
+          const auto it = py_aux_targets_.find(jn);
+          if (it != py_aux_targets_.end() && std::isfinite(it->second)) {
+            latched_arm_right_.emplace(jn, it->second);
+          }
+        }
+        latched_arm_left_.clear();
+        for (const auto& jn : peer.left_arm_joints) {
+          const auto it = py_aux_targets_.find(jn);
+          if (it != py_aux_targets_.end() && std::isfinite(it->second)) {
+            latched_arm_left_.emplace(jn, it->second);
+          }
+        }
         publish_full_body_vr_command(py_aux_targets_, "home");
       }
       return;
