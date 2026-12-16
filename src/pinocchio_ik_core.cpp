@@ -579,29 +579,131 @@ ControllerV23::ControllerV23(const std::filesystem::path& config_path,
           }
         }
       }
-      if (arm_cfg["control"] && arm_cfg["control"]["legacy_intervention"]) {
-        peer_teleop_.legacy_intervention =
-            arm_cfg["control"]["legacy_intervention"].as<bool>();
+      if (arm_cfg["control"] && arm_cfg["control"].IsMap()) {
+        const YAML::Node ctrl = arm_cfg["control"];
+        if (ctrl["legacy_intervention"]) {
+          peer_teleop_.legacy_intervention =
+              ctrl["legacy_intervention"].as<bool>();
+        }
+        if (ctrl["cpp_full_body_output"]) {
+          peer_teleop_.cpp_full_body_output =
+              ctrl["cpp_full_body_output"].as<bool>();
+        }
+        if (ctrl["enabled_on_start"]) {
+          peer_teleop_.enabled_on_start = ctrl["enabled_on_start"].as<bool>();
+        }
+        if (ctrl["command_topic"]) {
+          peer_teleop_.vr_command_topic = ctrl["command_topic"].as<std::string>();
+        }
+        if (ctrl["low_rate_state_topic"]) {
+          peer_teleop_.vr_low_rate_state_topic =
+              ctrl["low_rate_state_topic"].as<std::string>();
+        }
+        if (ctrl["low_rate_hands_topic"]) {
+          peer_teleop_.vr_low_rate_hands_topic =
+              ctrl["low_rate_hands_topic"].as<std::string>();
+        }
+        if (ctrl["hardware_ready_topic"]) {
+          peer_teleop_.hardware_ready_topic =
+              ctrl["hardware_ready_topic"].as<std::string>();
+        }
+        if (ctrl["safety_stop_topic"]) {
+          peer_teleop_.safety_stop_topic =
+              ctrl["safety_stop_topic"].as<std::string>();
+        }
+        if (ctrl["enable_topic"]) {
+          peer_teleop_.teleop_enable_topic =
+              ctrl["enable_topic"].as<std::string>();
+        }
+        if (ctrl["measured_arm_hold_max_age_ms"]) {
+          peer_teleop_.measured_arm_hold_max_age_ms =
+              ctrl["measured_arm_hold_max_age_ms"].as<double>();
+        }
+        if (ctrl["joint_state_timeout"]) {
+          peer_teleop_.joint_state_timeout_sec =
+              ctrl["joint_state_timeout"].as<double>();
+        }
       }
       if (arm_cfg["arms"] && arm_cfg["arms"].IsMap()) {
-        for (const auto& kv : arm_cfg["arms"]) {
-          const YAML::Node arm = kv.second;
-          if (arm && arm["joint_names"] && arm["joint_names"].IsSequence()) {
-            for (const auto& jn : arm["joint_names"]) {
-              peer_teleop_.arm_joint_names.push_back(jn.as<std::string>());
+        if (arm_cfg["arms"]["right"] && arm_cfg["arms"]["right"]["joint_names"] &&
+            arm_cfg["arms"]["right"]["joint_names"].IsSequence()) {
+          for (const auto& jn : arm_cfg["arms"]["right"]["joint_names"]) {
+            peer_teleop_.right_arm_joints.push_back(jn.as<std::string>());
+          }
+        }
+        if (arm_cfg["arms"]["left"] && arm_cfg["arms"]["left"]["joint_names"] &&
+            arm_cfg["arms"]["left"]["joint_names"].IsSequence()) {
+          for (const auto& jn : arm_cfg["arms"]["left"]["joint_names"]) {
+            peer_teleop_.left_arm_joints.push_back(jn.as<std::string>());
+          }
+        }
+        if (!peer_teleop_.right_arm_joints.empty() ||
+            !peer_teleop_.left_arm_joints.empty()) {
+          peer_teleop_.arm_joint_names = peer_teleop_.right_arm_joints;
+          peer_teleop_.arm_joint_names.insert(
+              peer_teleop_.arm_joint_names.end(),
+              peer_teleop_.left_arm_joints.begin(),
+              peer_teleop_.left_arm_joints.end());
+        } else {
+          for (const auto& kv : arm_cfg["arms"]) {
+            const YAML::Node arm = kv.second;
+            if (arm && arm["joint_names"] && arm["joint_names"].IsSequence()) {
+              for (const auto& jn : arm["joint_names"]) {
+                peer_teleop_.arm_joint_names.push_back(jn.as<std::string>());
+              }
+            }
+          }
+        }
+      }
+      if (arm_cfg["body"] && arm_cfg["body"].IsMap()) {
+        const YAML::Node body = arm_cfg["body"];
+        if (body["waist_joint_names"] && body["waist_joint_names"].IsSequence()) {
+          for (const auto& jn : body["waist_joint_names"]) {
+            peer_teleop_.waist_joint_names.push_back(jn.as<std::string>());
+          }
+        }
+        if (body["neck_joint_names"] && body["neck_joint_names"].IsSequence()) {
+          for (const auto& jn : body["neck_joint_names"]) {
+            const std::string name = jn.as<std::string>();
+            if (interface_->model().existJointName(name)) {
+              peer_teleop_.neck_joint_names.push_back(name);
             }
           }
         }
       }
       if (arm_cfg["grippers"] && arm_cfg["grippers"].IsMap()) {
+        if (arm_cfg["grippers"]["include_sim_joints"]) {
+          peer_teleop_.include_sim_joints =
+              arm_cfg["grippers"]["include_sim_joints"].as<bool>();
+        }
         for (const std::string side : {"right", "left"}) {
           const YAML::Node g = arm_cfg["grippers"][side];
-          if (g && g.IsMap() && g["sim_joint"] && g["sim_closed_position"]) {
-            peer_teleop_.gripper_limits[g["sim_joint"].as<std::string>()] =
-                g["sim_closed_position"].as<double>();
+          if (g && g.IsMap()) {
+            if (g["sim_joint"] && g["sim_closed_position"]) {
+              peer_teleop_.gripper_limits[g["sim_joint"].as<std::string>()] =
+                  g["sim_closed_position"].as<double>();
+            }
+            if (g["finger_topic"] && !g["finger_topic"].IsNull()) {
+              const std::string ftopic = g["finger_topic"].as<std::string>();
+              if (!ftopic.empty()) {
+                peer_teleop_.hand_output_topics[side] =
+                    peer_teleop_.legacy_intervention
+                        ? ("/control/vr/" + side + "_hand/joint_states")
+                        : ftopic;
+              }
+            }
           }
         }
       }
+      peer_teleop_.full_action_joints = peer_teleop_.arm_joint_names;
+      peer_teleop_.full_action_joints.insert(
+          peer_teleop_.full_action_joints.end(),
+          peer_teleop_.waist_joint_names.begin(),
+          peer_teleop_.waist_joint_names.end());
+      peer_teleop_.full_action_joints.insert(
+          peer_teleop_.full_action_joints.end(),
+          peer_teleop_.neck_joint_names.begin(),
+          peer_teleop_.neck_joint_names.end());
     } catch (...) {
       // Match Python's tolerant peer arm_teleop.yaml parsing.
     }

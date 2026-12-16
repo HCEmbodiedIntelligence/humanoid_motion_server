@@ -1,5 +1,6 @@
 #include "humanoid_motion_server/v23_solver_node.hpp"
 #include "humanoid_motion_server/pinocchio_ik_core.hpp"
+#include "humanoid_motion_server/rt_thread_utils.hpp"
 
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -157,6 +158,61 @@ struct ControlToken {
   }
 };
 
+struct StageTimingStats {
+  int64_t count = 0;
+  double max_wall_ms = 0.0;
+  double max_cpu_ms = 0.0;
+  double max_preempt_ms = 0.0;
+  double last_wall_ms = 0.0;
+  double last_cpu_ms = 0.0;
+
+  void record(int64_t wall_ns, int64_t cpu_ns) {
+    const double w = static_cast<double>(std::max<int64_t>(0, wall_ns)) / 1e6;
+    const double c = static_cast<double>(std::max<int64_t>(0, cpu_ns)) / 1e6;
+    const double p = std::max(0.0, w - c);
+    ++count;
+    last_wall_ms = w;
+    last_cpu_ms = c;
+    if (w > max_wall_ms) max_wall_ms = w;
+    if (c > max_cpu_ms) max_cpu_ms = c;
+    if (p > max_preempt_ms) max_preempt_ms = p;
+  }
+
+  void reset() { *this = StageTimingStats{}; }
+};
+
+builtin_interfaces::msg::Time ns_to_stamp(int64_t ns) {
+  builtin_interfaces::msg::Time t;
+  t.sec = static_cast<int32_t>(ns / 1000000000LL);
+  t.nanosec = static_cast<uint32_t>(ns % 1000000000LL);
+  return t;
+}
+
+bool parse_kv_bool(const std::unordered_map<std::string, std::string>& kv,
+                   const std::string& key,
+                   bool fallback) {
+  const auto it = kv.find(key);
+  if (it == kv.end()) return fallback;
+  return it->second == "1" || it->second == "true";
+}
+
+std::unordered_map<std::string, std::string> parse_semicolon_kv(
+    const std::string& text) {
+  std::unordered_map<std::string, std::string> out;
+  std::size_t start = 0;
+  while (start < text.size()) {
+    std::size_t end = text.find(';', start);
+    if (end == std::string::npos) end = text.size();
+    const std::size_t eq = text.find('=', start);
+    if (eq != std::string::npos && eq < end) {
+      out.emplace(text.substr(start, eq - start),
+                  text.substr(eq + 1, end - eq - 1));
+    }
+    start = end + 1;
+  }
+  return out;
+}
+
 class ControllerV23Node : public rclcpp::Node {
  public:
   explicit ControllerV23Node(const std::string& config_path)
@@ -285,16 +341,37 @@ class ControllerV23Node : public rclcpp::Node {
           std::chrono::milliseconds(50), [this]() { publish_heartbeat(); });
     }
 
+    init_cpp_full_body_pipeline(peer, latest_reliable_qos, feedback_reliable_qos);
+
+    rt_metrics_pub_ = this->create_publisher<std_msgs::msg::String>(
+        "/status/solver/rt_metrics", source_qos);
+    rt_metrics_reset_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+        "/control/solver/reset_rt_metrics", feedback_reliable_qos,
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          if (msg->data) {
+            tick_timing_.reset();
+            feedback_timing_.reset();
+            max_vr_pub_gap_ms_ = 0.0;
+            vr_gap_over_50ms_ = 0;
+            last_vr_pub_mono_ns_ = 0;
+          }
+        });
+    rt_metrics_timer_ = this->create_wall_timer(
+        std::chrono::seconds(1), [this]() { publish_rt_metrics(); });
+
     const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::duration<double>(1.0 / ros_cfg.rate));
     tick_timer_ = this->create_wall_timer(period, [this]() { on_tick(); });
 
     RCLCPP_INFO(this->get_logger(),
                 "reconstructed controller_v2_3 started: %zu free "
-                "joints, %d tasks, rate=%.1f Hz, backend=cpp17, intervention=%s",
+                "joints, %d tasks, rate=%.1f Hz, backend=cpp17, intervention=%s, "
+                "cpp_full_body=%s (%zu joints)",
                 controller_->free_joint_names().size(),
                 controller_->total_task_count(), ros_cfg.rate,
-                intervention_enabled_ ? "enabled" : "disabled");
+                intervention_enabled_ ? "enabled" : "disabled",
+                cpp_full_body_enabled_ ? "enabled" : "disabled",
+                peer.full_action_joints.size());
   }
 
   bool intervention_active() const {
@@ -344,6 +421,7 @@ class ControllerV23Node : public rclcpp::Node {
     clutch_event_ns_ = std::max(clutch_event_ns_, reset_cutoff_ns_);
     source_target_pending_ = true;
     controller_->targets().clear();
+    clear_full_body_holds();
   }
 
   void on_control_source(const std_msgs::msg::String& msg) {
@@ -399,6 +477,18 @@ class ControllerV23Node : public rclcpp::Node {
   }
 
   void on_joint_state(const sensor_msgs::msg::JointState& msg) {
+    const int64_t t0_wall = hc::rt::monotonic_time_ns();
+    const int64_t t0_cpu = hc::rt::thread_cpu_time_ns();
+    struct TimingGuard {
+      StageTimingStats& stats;
+      int64_t w0;
+      int64_t c0;
+      ~TimingGuard() {
+        stats.record(hc::rt::monotonic_time_ns() - w0,
+                     hc::rt::thread_cpu_time_ns() - c0);
+      }
+    } guard{feedback_timing_, t0_wall, t0_cpu};
+
     ++feedback_received_total_;
     const int64_t now_ns = this->get_clock()->now().nanoseconds();
     const int64_t stamp_ns = stamp_to_ns(msg.header.stamp);
@@ -465,6 +555,9 @@ class ControllerV23Node : public rclcpp::Node {
 
     try {
       controller_->update_joint_state(msg.name, msg.position);
+      if (cpp_full_body_enabled_) {
+        update_full_body_feedback(msg, stamp_ns);
+      }
       if (resetting) {
         controller_->reset_to_feedback();
         reset_pending_ = false;
@@ -586,6 +679,9 @@ class ControllerV23Node : public rclcpp::Node {
     }
     controller_->update_tf_targets(targets);
     source_target_pending_ = false;
+    if (!owned) {
+      last_ee_target_mono_ = monotonic_seconds();
+    }
     return true;
   }
 
@@ -792,9 +888,340 @@ class ControllerV23Node : public rclcpp::Node {
     ack_pub_->publish(msg);
   }
 
+  void init_cpp_full_body_pipeline(
+      const hc::v23::PeerTeleopConfig& peer,
+      const rclcpp::QoS& latest_reliable_qos,
+      const rclcpp::QoS& feedback_reliable_qos) {
+    bool enabled = peer.cpp_full_body_output;
+    if (const char* env_flag = std::getenv("HC_CPP_FULL_BODY_OUTPUT")) {
+      const std::string flag = trim_lower(env_flag);
+      if (flag == "1" || flag == "true" || flag == "on") enabled = true;
+      if (flag == "0" || flag == "false" || flag == "off") enabled = false;
+    }
+    if (!enabled || peer.full_action_joints.empty() || peer.include_sim_joints) {
+      cpp_full_body_enabled_ = false;
+      return;
+    }
+    cpp_full_body_enabled_ = true;
+    teleop_enabled_ = peer.enabled_on_start;
+    if (const char* start_dis = std::getenv("HC_CONTROL_START_DISABLED")) {
+      if (std::string(start_dis) == "1") {
+        teleop_enabled_ = false;
+      }
+    }
+    for (const auto& name : peer.full_action_joints) {
+      full_action_joint_set_.insert(name);
+    }
+    for (const auto& name : peer.arm_joint_names) {
+      arm_joint_set_.insert(name);
+    }
+    latest_measured_joints_.reserve(peer.full_action_joints.size() + 8);
+
+    auto state_qos =
+        rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+    auto cmd_pub_qos = rclcpp::QoS(rclcpp::KeepLast(4)).reliable();
+
+    vr_command_pub_ = this->create_publisher<sensor_msgs::msg::JointState>(
+        peer.vr_command_topic, cmd_pub_qos);
+    for (const auto& [side, topic] : peer.hand_output_topics) {
+      vr_hand_pubs_[side] = this->create_publisher<sensor_msgs::msg::JointState>(
+          topic, rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
+    }
+
+    hardware_ready_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+        peer.hardware_ready_topic, state_qos,
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          const bool ready = msg->data;
+          if (!ready || !hardware_ready_) {
+            clear_full_body_holds();
+          }
+          hardware_ready_ = ready;
+        });
+    emergency_stop_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+        peer.safety_stop_topic, feedback_reliable_qos,
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          if (msg->data) {
+            teleop_enabled_ = false;
+            stop_active_ = true;
+            last_direct_stop_ns_ = this->get_clock()->now().nanoseconds();
+            clear_full_body_holds();
+            clear_hand_targets();
+          }
+        });
+    teleop_enable_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+        peer.teleop_enable_topic, feedback_reliable_qos,
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          if (intervention_active()) return;
+          if (msg->data) {
+            teleop_enabled_ = true;
+            stop_active_ = false;
+          } else {
+            teleop_enabled_ = false;
+            clear_full_body_holds();
+          }
+        });
+    low_rate_state_sub_ =
+        this->create_subscription<sensor_msgs::msg::JointState>(
+            peer.vr_low_rate_state_topic, state_qos,
+            [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
+              on_low_rate_state(*msg);
+            });
+    low_rate_hands_sub_ =
+        this->create_subscription<sensor_msgs::msg::JointState>(
+            peer.vr_low_rate_hands_topic, latest_reliable_qos,
+            [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
+              on_low_rate_hands(*msg);
+            });
+  }
+
+  void clear_full_body_holds() {
+    latched_arm_right_.clear();
+    latched_arm_left_.clear();
+    release_latched_aux_holds_.clear();
+    last_vr_pub_mono_ns_ = 0;
+  }
+
+  void clear_hand_targets() {
+    hand_targets_.clear();
+  }
+
+  void update_full_body_feedback(const sensor_msgs::msg::JointState& msg,
+                                 int64_t stamp_ns) {
+    bool all_present = true;
+    for (std::size_t i = 0; i < msg.name.size(); ++i) {
+      if (std::isfinite(msg.position[i])) {
+        latest_measured_joints_[msg.name[i]] = msg.position[i];
+      }
+    }
+    for (const auto& req : full_action_joint_set_) {
+      if (latest_measured_joints_.find(req) == latest_measured_joints_.end()) {
+        all_present = false;
+        break;
+      }
+    }
+    if (all_present) {
+      has_complete_full_feedback_ = true;
+      latest_measured_source_ns_ = stamp_ns;
+      latest_measured_mono_sec_ = monotonic_seconds();
+    }
+  }
+
+  void on_low_rate_state(const sensor_msgs::msg::JointState& msg) {
+    const int64_t stamp_ns = stamp_to_ns(msg.header.stamp);
+    const auto kv = parse_semicolon_kv(msg.header.frame_id);
+    const bool next_enabled = parse_kv_bool(kv, "enabled", teleop_enabled_);
+    const bool next_stop = parse_kv_bool(kv, "stop", stop_active_);
+    if (next_stop) {
+      stop_active_ = true;
+      teleop_enabled_ = false;
+    } else if (stamp_ns == 0 || stamp_ns >= last_direct_stop_ns_) {
+      stop_active_ = false;
+      teleop_enabled_ = next_enabled;
+    }
+    py_homing_ = parse_kv_bool(kv, "homing", false);
+    py_manual_right_ = parse_kv_bool(kv, "right", false);
+    py_manual_left_ = parse_kv_bool(kv, "left", false);
+    py_body_active_ = parse_kv_bool(kv, "body", false);
+    py_collision_blocked_ = parse_kv_bool(kv, "collision", false);
+    py_rearm_blocked_ = parse_kv_bool(kv, "rearm_blocked", false);
+    py_source_feedback_pending_ = parse_kv_bool(kv, "src_pending", false);
+    if (parse_kv_bool(kv, "clear_hands", false)) {
+      clear_hand_targets();
+    }
+    if (!teleop_enabled_ || stop_active_ || py_source_feedback_pending_) {
+      clear_full_body_holds();
+    }
+
+    py_aux_targets_.clear();
+    if (msg.name.size() == msg.position.size()) {
+      for (std::size_t i = 0; i < msg.name.size(); ++i) {
+        if (std::isfinite(msg.position[i])) {
+          py_aux_targets_[msg.name[i]] = msg.position[i];
+        }
+      }
+    }
+    py_state_mono_ = monotonic_seconds();
+  }
+
+  void on_low_rate_hands(const sensor_msgs::msg::JointState& msg) {
+    if (msg.name.size() != msg.position.size() || msg.name.empty()) {
+      return;
+    }
+    // frame_id format: "<side>#<proof>" (e.g. "right#" or "left#hc1:...")
+    const std::size_t sep = msg.header.frame_id.find('#');
+    const std::string side =
+        (sep == std::string::npos) ? msg.header.frame_id
+                                   : msg.header.frame_id.substr(0, sep);
+    const std::string proof =
+        (sep == std::string::npos) ? std::string()
+                                   : msg.header.frame_id.substr(sep + 1);
+    if (side != "right" && side != "left") {
+      return;
+    }
+    for (double v : msg.position) {
+      if (!std::isfinite(v)) return;
+    }
+    HandTargetState state;
+    state.names = msg.name;
+    state.positions = msg.position;
+    state.proof = proof;
+    state.updated_mono = monotonic_seconds();
+    hand_targets_[side] = std::move(state);
+  }
+
+  const std::unordered_map<std::string, double>& latched_arm_hold(
+      const std::string& side, const std::vector<std::string>& joint_names) {
+    auto& slot = (side == "right") ? latched_arm_right_ : latched_arm_left_;
+    bool ready = (slot.size() == joint_names.size());
+    if (ready) {
+      for (const auto& jn : joint_names) {
+        if (slot.find(jn) == slot.end()) {
+          ready = false;
+          break;
+        }
+      }
+    }
+    if (!ready) {
+      slot.clear();
+      for (const auto& jn : joint_names) {
+        const auto it = latest_measured_joints_.find(jn);
+        if (it != latest_measured_joints_.end()) {
+          slot.emplace(jn, it->second);
+        }
+      }
+    }
+    return slot;
+  }
+
+  int64_t next_monotonic_ros_stamp_ns() {
+    int64_t now_ns = this->get_clock()->now().nanoseconds();
+    if (now_ns <= last_vr_pub_stamp_ns_) {
+      now_ns = last_vr_pub_stamp_ns_ + 1000LL;
+    }
+    last_vr_pub_stamp_ns_ = now_ns;
+    return now_ns;
+  }
+
+  void publish_full_body_vr_command(
+      const std::unordered_map<std::string, double>& commanded,
+      const std::string& frame_id) {
+    const auto& peer = controller_->peer_teleop_config();
+    sensor_msgs::msg::JointState out;
+    out.header.stamp = ns_to_stamp(next_monotonic_ros_stamp_ns());
+    out.header.frame_id = frame_id;
+    out.name = peer.full_action_joints;
+    out.position.reserve(peer.full_action_joints.size());
+
+    std::unordered_map<std::string, double> next_aux_holds;
+    next_aux_holds.reserve(peer.waist_joint_names.size() +
+                           peer.neck_joint_names.size());
+
+    for (const auto& jn : peer.full_action_joints) {
+      const auto cmd_it = commanded.find(jn);
+      if (cmd_it != commanded.end() && std::isfinite(cmd_it->second)) {
+        out.position.push_back(cmd_it->second);
+        continue;
+      }
+      if (arm_joint_set_.count(jn) > 0) {
+        // Arm joints must always be explicitly supplied by IK or latched_arm_hold.
+        return;
+      }
+      const auto hold_it = release_latched_aux_holds_.find(jn);
+      if (hold_it != release_latched_aux_holds_.end() &&
+          std::isfinite(hold_it->second)) {
+        out.position.push_back(hold_it->second);
+        next_aux_holds.emplace(jn, hold_it->second);
+        continue;
+      }
+      const auto obs_it = latest_measured_joints_.find(jn);
+      if (obs_it != latest_measured_joints_.end() &&
+          std::isfinite(obs_it->second)) {
+        out.position.push_back(obs_it->second);
+        next_aux_holds.emplace(jn, obs_it->second);
+        continue;
+      }
+      return;
+    }
+
+    release_latched_aux_holds_ = std::move(next_aux_holds);
+    const int64_t pub_mono_ns = hc::rt::monotonic_time_ns();
+    vr_command_pub_->publish(out);
+    if (last_vr_pub_mono_ns_ > 0 && pub_mono_ns > last_vr_pub_mono_ns_) {
+      const double gap_ms =
+          static_cast<double>(pub_mono_ns - last_vr_pub_mono_ns_) / 1e6;
+      if (gap_ms > max_vr_pub_gap_ms_) max_vr_pub_gap_ms_ = gap_ms;
+      if (gap_ms > 50.0) ++vr_gap_over_50ms_;
+    }
+    last_vr_pub_mono_ns_ = pub_mono_ns;
+    ++vr_published_total_;
+  }
+
+  void publish_100hz_vr_hands() {
+    if (vr_hand_pubs_.empty() || hand_targets_.empty()) {
+      return;
+    }
+    for (const auto& [side, pub] : vr_hand_pubs_) {
+      const auto it = hand_targets_.find(side);
+      if (it == hand_targets_.end() || it->second.names.empty()) {
+        continue;
+      }
+      int64_t hand_stamp_ns = this->get_clock()->now().nanoseconds();
+      auto& last_hand_ns = last_hand_pub_stamp_ns_[side];
+      if (hand_stamp_ns <= last_hand_ns) {
+        hand_stamp_ns = last_hand_ns + 1000LL;
+      }
+      last_hand_ns = hand_stamp_ns;
+
+      sensor_msgs::msg::JointState msg;
+      msg.header.stamp = ns_to_stamp(hand_stamp_ns);
+      msg.header.frame_id = it->second.proof;
+      msg.name = it->second.names;
+      msg.position = it->second.positions;
+      pub->publish(msg);
+    }
+  }
+
+  void publish_rt_metrics() {
+    if (!rt_metrics_pub_) return;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3)
+        << "{\"tid\":" << static_cast<int>(hc::rt::current_tid())
+        << ",\"cpp_full_body\":" << (cpp_full_body_enabled_ ? "true" : "false")
+        << ",\"vr_published_total\":" << vr_published_total_
+        << ",\"max_vr_pub_gap_ms\":" << max_vr_pub_gap_ms_
+        << ",\"vr_gap_over_50ms\":" << vr_gap_over_50ms_
+        << ",\"on_tick\":{\"count\":" << tick_timing_.count
+        << ",\"max_wall_ms\":" << tick_timing_.max_wall_ms
+        << ",\"max_cpu_ms\":" << tick_timing_.max_cpu_ms
+        << ",\"max_preempt_ms\":" << tick_timing_.max_preempt_ms << "}"
+        << ",\"on_joint_state\":{\"count\":" << feedback_timing_.count
+        << ",\"max_wall_ms\":" << feedback_timing_.max_wall_ms
+        << ",\"max_cpu_ms\":" << feedback_timing_.max_cpu_ms
+        << ",\"max_preempt_ms\":" << feedback_timing_.max_preempt_ms << "}}";
+    std_msgs::msg::String msg;
+    msg.data = oss.str();
+    rt_metrics_pub_->publish(msg);
+  }
+
   void on_tick() {
+    const int64_t t0_wall = hc::rt::monotonic_time_ns();
+    const int64_t t0_cpu = hc::rt::thread_cpu_time_ns();
+    struct TimingGuard {
+      StageTimingStats& stats;
+      int64_t w0;
+      int64_t c0;
+      ~TimingGuard() {
+        stats.record(hc::rt::monotonic_time_ns() - w0,
+                     hc::rt::thread_cpu_time_ns() - c0);
+      }
+    } guard{tick_timing_, t0_wall, t0_cpu};
+
     const bool owned = intervention_active();
     if (owned && !intervention_authorized()) {
+      return;
+    }
+    if (!owned && cpp_full_body_enabled_) {
+      on_tick_cpp_full_body();
       return;
     }
     if (reset_pending_) {
@@ -894,6 +1321,181 @@ class ControllerV23Node : public rclcpp::Node {
     }
   }
 
+  void on_tick_cpp_full_body() {
+    const auto& peer = controller_->peer_teleop_config();
+    const double now_mono = monotonic_seconds();
+    const int64_t now_ns = this->get_clock()->now().nanoseconds();
+
+    // Step Pinocchio solver whenever VR feedback & targets are ready so
+    // /status/solver/joint_states and /control/solver/joint_targets stay warm.
+    std::unordered_map<std::string, double> solved_map;
+    bool solver_step_ok = false;
+    if (control_source_ == "vr" && !reset_pending_ && !source_target_pending_ &&
+        controller_->have_feedback()) {
+      std::vector<double> held_q;
+      if (clutch_held_) {
+        held_q.resize(clutch_q_indices_.size());
+        for (std::size_t i = 0; i < clutch_q_indices_.size(); ++i) {
+          held_q[i] = controller_->command_q()[clutch_q_indices_[i]];
+        }
+      }
+      try {
+        auto [names, positions] = controller_->step();
+        if (!held_q.empty()) {
+          for (std::size_t i = 0; i < clutch_columns_.size(); ++i) {
+            controller_->command_q()[clutch_q_indices_[i]] = held_q[i];
+            controller_->previous_velocity()[clutch_columns_[i]] = 0.0;
+            positions[clutch_columns_[i]] = held_q[i];
+          }
+        }
+        failure_count_ = 0;
+        sensor_msgs::msg::JointState solver_msg;
+        solver_msg.header.stamp = ns_to_stamp(now_ns);
+        if (clutch_held_) {
+          solver_msg.header.frame_id = "solver_clutch_hold";
+        }
+        solver_msg.name = std::move(names);
+        solver_msg.position.resize(static_cast<std::size_t>(positions.size()));
+        solved_map.reserve(solver_msg.name.size());
+        for (Eigen::Index i = 0; i < positions.size(); ++i) {
+          const double v = positions[i];
+          solver_msg.position[static_cast<std::size_t>(i)] = v;
+          solved_map.emplace(solver_msg.name[static_cast<std::size_t>(i)], v);
+        }
+        command_pub_->publish(solver_msg);
+        if (solver_pub_) {
+          solver_pub_->publish(solver_msg);
+        }
+        solver_step_ok = !clutch_held_;
+      } catch (const std::exception& exc) {
+        ++failure_count_;
+        if (now_mono - last_failure_log_ >= 1.0) {
+          last_failure_log_ = now_mono;
+          RCLCPP_ERROR(this->get_logger(),
+                       "controller step failed; falling back to measured hold: %s",
+                       exc.what());
+        }
+      }
+    } else if (reset_pending_ && now_mono - last_reset_wait_log_ >= 2.0) {
+      last_reset_wait_log_ = now_mono;
+      RCLCPP_WARN(this->get_logger(),
+                  "solver reset waiting for fresh feedback (cutoff_ns=%ld)",
+                  static_cast<long>(reset_cutoff_ns_));
+    }
+
+    const int64_t feedback_age_ns = now_ns - latest_measured_source_ns_;
+    const bool feedback_complete_and_fresh =
+        has_complete_full_feedback_ &&
+        (now_mono - latest_measured_mono_sec_ <= peer.joint_state_timeout_sec) &&
+        (feedback_age_ns >= -50000000LL) && (feedback_age_ns <= 250000000LL);
+
+    const bool can_retain_hold =
+        teleop_enabled_ && !stop_active_ && hardware_ready_ &&
+        !py_collision_blocked_ && control_source_ == "vr" &&
+        !py_source_feedback_pending_ && !intervention_active();
+
+    if (!py_homing_ && !can_retain_hold) {
+      clear_full_body_holds();
+      return;
+    }
+    if (!teleop_enabled_ || stop_active_ || !hardware_ready_ ||
+        control_source_ != "vr" || py_source_feedback_pending_ ||
+        !feedback_complete_and_fresh) {
+      return;
+    }
+
+    // 100 Hz C++ hand output (zero Python GIL)
+    publish_100hz_vr_hands();
+
+    // Case 1: Homing trajectory generated by low-rate state machine
+    if (py_homing_) {
+      if (!py_collision_blocked_ && (now_mono - py_state_mono_ <= 0.25) &&
+          !py_aux_targets_.empty()) {
+        publish_full_body_vr_command(py_aux_targets_, "home");
+      }
+      return;
+    }
+
+    if (py_collision_blocked_) {
+      return;
+    }
+
+    const bool ee_fresh = (now_mono - last_ee_target_mono_ <= 0.5);
+    const bool active_right = solver_step_ok && !py_rearm_blocked_ &&
+                              !clutch_reset_pending_ && ee_fresh &&
+                              py_manual_right_;
+    const bool active_left = solver_step_ok && !py_rearm_blocked_ &&
+                             !clutch_reset_pending_ && ee_fresh &&
+                             py_manual_left_;
+
+    std::unordered_map<std::string, double> merged;
+    merged.reserve(peer.full_action_joints.size());
+
+    if (active_right || active_left) {
+      // Active IK on clutched arm(s); partner holds latched pose if single-arm tracked.
+      if (active_right) {
+        for (const auto& jn : peer.right_arm_joints) {
+          const auto it = solved_map.find(jn);
+          if (it == solved_map.end()) return;
+          merged.emplace(jn, it->second);
+        }
+        latched_arm_right_.clear();
+      } else {
+        const auto& held = latched_arm_hold("right", peer.right_arm_joints);
+        if (held.size() != peer.right_arm_joints.size()) return;
+        merged.insert(held.begin(), held.end());
+      }
+
+      if (active_left) {
+        for (const auto& jn : peer.left_arm_joints) {
+          const auto it = solved_map.find(jn);
+          if (it == solved_map.end()) return;
+          merged.emplace(jn, it->second);
+        }
+        latched_arm_left_.clear();
+      } else {
+        const auto& held = latched_arm_hold("left", peer.left_arm_joints);
+        if (held.size() != peer.left_arm_joints.size()) return;
+        merged.insert(held.begin(), held.end());
+      }
+    } else {
+      // Idle / unclutched C++ measured_arm_hold at 100 Hz
+      const int64_t hold_max_age_ns = static_cast<int64_t>(
+          std::llround(peer.measured_arm_hold_max_age_ms * 1000000.0));
+      const bool hold_sample_fresh = (feedback_age_ns <= hold_max_age_ns);
+      const bool body_fresh =
+          py_body_active_ && (now_mono - py_state_mono_ <= 0.25);
+      if (!hold_sample_fresh && !body_fresh) {
+        return;
+      }
+      const auto& held_r = latched_arm_hold("right", peer.right_arm_joints);
+      const auto& held_l = latched_arm_hold("left", peer.left_arm_joints);
+      if (held_r.size() != peer.right_arm_joints.size() ||
+          held_l.size() != peer.left_arm_joints.size()) {
+        return;
+      }
+      merged.insert(held_r.begin(), held_r.end());
+      merged.insert(held_l.begin(), held_l.end());
+    }
+
+    if (py_body_active_ && (now_mono - py_state_mono_ <= 0.25)) {
+      for (const auto& jn : peer.waist_joint_names) {
+        const auto it = py_aux_targets_.find(jn);
+        if (it != py_aux_targets_.end()) {
+          merged[jn] = it->second;
+        }
+      }
+    }
+    for (const auto& jn : peer.neck_joint_names) {
+      const auto it = py_aux_targets_.find(jn);
+      if (it != py_aux_targets_.end() && (now_mono - py_state_mono_ <= 0.25)) {
+        merged[jn] = it->second;
+      }
+    }
+
+    publish_full_body_vr_command(merged, "");
+  }
+
   std::unique_ptr<ControllerV23> controller_;
   std::unordered_set<std::string> free_joint_set_;
   std::vector<TargetStore::Key> ee_pose_order_;
@@ -958,6 +1560,64 @@ class ControllerV23Node : public rclcpp::Node {
   std::string control_source_ = "vr";
   bool source_target_pending_ = false;
   int64_t source_target_cutoff_ns_ = 0;
+
+  // C++ 100 Hz measured_arm_hold + full-body assembly + hand stream state
+  struct HandTargetState {
+    std::vector<std::string> names;
+    std::vector<double> positions;
+    std::string proof;
+    double updated_mono = 0.0;
+  };
+  bool cpp_full_body_enabled_ = false;
+  bool teleop_enabled_ = false;
+  bool stop_active_ = false;
+  bool hardware_ready_ = false;
+  int64_t last_direct_stop_ns_ = 0;
+  bool has_complete_full_feedback_ = false;
+  int64_t latest_measured_source_ns_ = 0;
+  double latest_measured_mono_sec_ = -std::numeric_limits<double>::infinity();
+  double last_ee_target_mono_ = -std::numeric_limits<double>::infinity();
+  std::unordered_set<std::string> full_action_joint_set_;
+  std::unordered_set<std::string> arm_joint_set_;
+  std::unordered_map<std::string, double> latest_measured_joints_;
+  std::unordered_map<std::string, double> latched_arm_right_;
+  std::unordered_map<std::string, double> latched_arm_left_;
+  std::unordered_map<std::string, double> release_latched_aux_holds_;
+  std::unordered_map<std::string, HandTargetState> hand_targets_;
+  std::unordered_map<std::string, int64_t> last_hand_pub_stamp_ns_;
+  int64_t last_vr_pub_stamp_ns_ = 0;
+  int64_t last_vr_pub_mono_ns_ = 0;
+  int64_t vr_published_total_ = 0;
+  int64_t vr_gap_over_50ms_ = 0;
+  double max_vr_pub_gap_ms_ = 0.0;
+
+  bool py_homing_ = false;
+  bool py_manual_right_ = false;
+  bool py_manual_left_ = false;
+  bool py_body_active_ = false;
+  bool py_collision_blocked_ = false;
+  bool py_rearm_blocked_ = false;
+  bool py_source_feedback_pending_ = false;
+  double py_state_mono_ = -std::numeric_limits<double>::infinity();
+  std::unordered_map<std::string, double> py_aux_targets_;
+
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr vr_command_pub_;
+  std::unordered_map<std::string,
+                     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr>
+      vr_hand_pubs_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hardware_ready_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_stop_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr teleop_enable_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr
+      low_rate_state_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr
+      low_rate_hands_sub_;
+
+  StageTimingStats tick_timing_;
+  StageTimingStats feedback_timing_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr rt_metrics_pub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr rt_metrics_reset_sub_;
+  rclcpp::TimerBase::SharedPtr rt_metrics_timer_;
 };
 
 }  // namespace
@@ -971,11 +1631,33 @@ int run_v23_solver_node(const std::string& config_path, int argc, char** argv) {
     return 2;
   }
 
+  const int rt_cpu = hc::rt::resolve_rt_cpu("HC_V23_CPU", 2);
+  const auto support_cpus = hc::rt::resolve_support_cpus(rt_cpu);
+  if (!support_cpus.empty()) {
+    // Bind initial process to support_cpus BEFORE rclcpp::init() so all
+    // FastDDS background threads inherit support_cpus (e.g. CPUs 4-5).
+    hc::rt::set_thread_affinity(0, support_cpus);
+  }
+
   rclcpp::init(argc, argv);
   try {
     auto node = std::make_shared<ControllerV23Node>(config_path);
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);
+
+    const int target_rtprio = hc::rt::env_int("HC_V23_RTPRIO", 42);
+    const int target_nice = hc::rt::env_int("HC_V23_NICE", -15);
+    const auto setup = hc::rt::pin_main_rt_thread(
+        rt_cpu, support_cpus, target_rtprio, target_nice);
+    RCLCPP_INFO(
+        node->get_logger(),
+        "[RT-Affinity] main_tid=%d pinned_rt_cpu=%d support_cpus=[%s] "
+        "moved_aux=%d sched_fifo=%s(rtprio=%d) nice=%d",
+        static_cast<int>(setup.main_tid), setup.pinned_rt_cpu,
+        hc::rt::format_cpu_set(setup.support_cpus).c_str(),
+        setup.moved_aux_threads, setup.fifo_ok ? "on" : "off",
+        setup.applied_rtprio, setup.applied_nice);
+
     executor.spin();
     executor.remove_node(node);
   } catch (const std::exception& exc) {

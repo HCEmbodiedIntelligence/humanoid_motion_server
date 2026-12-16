@@ -107,8 +107,25 @@ struct RosInterfaceConfig {
 
 struct PeerTeleopConfig {
   bool legacy_intervention = false;
+  bool cpp_full_body_output = false;
+  bool enabled_on_start = true;
+  bool include_sim_joints = false;
+  std::vector<std::string> right_arm_joints;
+  std::vector<std::string> left_arm_joints;
   std::vector<std::string> arm_joint_names;
+  std::vector<std::string> waist_joint_names;
+  std::vector<std::string> neck_joint_names;
+  std::vector<std::string> full_action_joints;
   std::unordered_map<std::string, double> gripper_limits;
+  std::unordered_map<std::string, std::string> hand_output_topics;
+  std::string vr_command_topic = "/control/vr/joint_states";
+  std::string vr_low_rate_state_topic = "/control/vr/low_rate_state";
+  std::string vr_low_rate_hands_topic = "/control/vr/low_rate_hands";
+  std::string hardware_ready_topic = "/status/hardware/ready";
+  std::string safety_stop_topic = "/control/emergency_stop";
+  std::string teleop_enable_topic = "/control/teleop/enabled";
+  double measured_arm_hold_max_age_ms = 30.0;
+  double joint_state_timeout_sec = 0.5;
 };
 
 class PinocchioInterfaceV3 {
