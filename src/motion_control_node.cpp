@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <set>
 #include <thread>
+#include <type_traits>
 
 namespace hc::motion {
 
@@ -430,94 +431,80 @@ void HumanoidMotionControlNode::setup_channel(const ChannelConfig& ch) {
             },
             sub_opts));
   } else if (ch.kind == "move_j") {
-    ChannelConfig copy = ch;
-    auto server = rclcpp_action::create_server<MoveJ>(
-        this, ch.endpoint,
-        [this, copy](const rclcpp_action::GoalUUID&,
-                     std::shared_ptr<const MoveJ::Goal>) {
-          std::lock_guard<std::mutex> lk(state_mu_);
-          if (!have_feedback_ ||
-              !ownership_.channel_permitted(copy.is_vr_channel(), monotonic_seconds())) {
-            return rclcpp_action::GoalResponse::REJECT;
-          }
-          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-        },
-        [this, copy](const std::shared_ptr<rclcpp_action::ServerGoalHandle<MoveJ>>) {
-          std::lock_guard<std::mutex> lk(state_mu_);
-          auto it = active_moves_.find(copy.group);
-          if (it != active_moves_.end() && it->second) {
-            it->second->cancel_requested.store(true);
-          }
-          move_cv_.notify_all();
-          return rclcpp_action::CancelResponse::ACCEPT;
-        },
-        [this, copy](const std::shared_ptr<rclcpp_action::ServerGoalHandle<MoveJ>> gh) {
-          std::thread([this, gh, copy]() { execute_move_j(gh, copy); }).detach();
-        },
-        rcl_action_server_get_default_options(),
-        cb_group_);
-    action_servers_.push_back(server);
+    setup_move_action<MoveJ>(ch);
   } else if (ch.kind == "move_p") {
-    ChannelConfig copy = ch;
-    auto server = rclcpp_action::create_server<MoveP>(
-        this, ch.endpoint,
-        [this, copy](const rclcpp_action::GoalUUID&,
-                     std::shared_ptr<const MoveP::Goal>) {
-          std::lock_guard<std::mutex> lk(state_mu_);
-          if (!have_feedback_ ||
-              !ownership_.channel_permitted(copy.is_vr_channel(), monotonic_seconds())) {
-            return rclcpp_action::GoalResponse::REJECT;
-          }
-          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-        },
-        [this, copy](const std::shared_ptr<rclcpp_action::ServerGoalHandle<MoveP>>) {
-          std::lock_guard<std::mutex> lk(state_mu_);
-          auto it = active_moves_.find(copy.group);
-          if (it != active_moves_.end() && it->second) {
-            it->second->cancel_requested.store(true);
-          }
-          move_cv_.notify_all();
-          return rclcpp_action::CancelResponse::ACCEPT;
-        },
-        [this, copy](const std::shared_ptr<rclcpp_action::ServerGoalHandle<MoveP>> gh) {
-          std::thread([this, gh, copy]() {
-            execute_cartesian_move<MoveP>(gh, copy);
-          }).detach();
-        },
-        rcl_action_server_get_default_options(),
-        cb_group_);
-    action_servers_.push_back(server);
+    setup_move_action<MoveP>(ch);
   } else if (ch.kind == "move_l") {
-    ChannelConfig copy = ch;
-    auto server = rclcpp_action::create_server<MoveL>(
-        this, ch.endpoint,
-        [this, copy](const rclcpp_action::GoalUUID&,
-                     std::shared_ptr<const MoveL::Goal>) {
-          std::lock_guard<std::mutex> lk(state_mu_);
-          if (!have_feedback_ ||
-              !ownership_.channel_permitted(copy.is_vr_channel(), monotonic_seconds())) {
-            return rclcpp_action::GoalResponse::REJECT;
-          }
-          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-        },
-        [this, copy](const std::shared_ptr<rclcpp_action::ServerGoalHandle<MoveL>>) {
-          std::lock_guard<std::mutex> lk(state_mu_);
-          auto it = active_moves_.find(copy.group);
-          if (it != active_moves_.end() && it->second) {
-            it->second->cancel_requested.store(true);
-          }
-          move_cv_.notify_all();
-          return rclcpp_action::CancelResponse::ACCEPT;
-        },
-        [this, copy](const std::shared_ptr<rclcpp_action::ServerGoalHandle<MoveL>> gh) {
-          std::thread([this, gh, copy]() {
-            execute_cartesian_move<MoveL>(gh, copy);
-          }).detach();
-        },
-        rcl_action_server_get_default_options(),
-        cb_group_);
-    action_servers_.push_back(server);
+    setup_move_action<MoveL>(ch);
   }
+}
+
+bool HumanoidMotionControlNode::channel_ready_locked(
+    const ChannelConfig& ch, double now) const {
+  return have_feedback_ && now - last_feedback_mono_s_ <= feedback_max_age_s_ &&
+         ownership_.channel_permitted(ch.is_vr_channel(), now);
+}
+
+template <typename ActionT>
+bool HumanoidMotionControlNode::claim_move_locked(
+    std::unique_lock<std::mutex>& lock, const ChannelConfig& ch,
+    const std::string& group, rclcpp_action::ServerGoalHandle<ActionT>& goal) {
+  const bool canceled = goal.is_canceling();
+  if (pending_moves_.take(group, goal.get_goal_id()) && !canceled &&
+      channel_ready_locked(ch, monotonic_seconds())) {
+    return true;  // Keep the lock through installation in active_moves_.
+  }
+  lock.unlock();
+  auto result = std::make_shared<typename ActionT::Result>();
+  result->status.code = canceled ? humanoid_motion_interfaces::msg::Status::CANCELED
+                                 : humanoid_motion_interfaces::msg::Status::PREEMPTED;
+  result->status.message = "Move superseded or authorization expired before execution";
+  if (canceled) {
+    goal.canceled(result);
+  } else {
+    goal.abort(result);
+  }
+  return false;
+}
+
+template <typename ActionT>
+void HumanoidMotionControlNode::setup_move_action(const ChannelConfig& ch) {
+  using Handle = rclcpp_action::ServerGoalHandle<ActionT>;
+  auto server = rclcpp_action::create_server<ActionT>(
+      this, ch.endpoint,
+      [this, ch](const rclcpp_action::GoalUUID& id,
+                 std::shared_ptr<const typename ActionT::Goal> goal) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        const auto& group = ch.group.empty() ? goal->group_name : ch.group;
+        if (!group_indices_.count(group) || !channel_ready_locked(ch, monotonic_seconds())) {
+          return rclcpp_action::GoalResponse::REJECT;
+        }
+        pending_moves_.remember(group, id);
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+      },
+      [this, ch](const std::shared_ptr<Handle> gh) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        const auto& group = ch.group.empty() ? gh->get_goal()->group_name : ch.group;
+        const auto& id = gh->get_goal_id();
+        pending_moves_.take(group, id);
+        auto it = active_moves_.find(group);
+        if (it != active_moves_.end() && it->second && it->second->id == id) {
+          it->second->cancel_requested.store(true);
+        }
+        move_cv_.notify_all();
+        return rclcpp_action::CancelResponse::ACCEPT;
+      },
+      [this, ch](const std::shared_ptr<Handle> gh) {
+        std::thread([this, gh, ch]() {
+          if constexpr (std::is_same_v<ActionT, MoveJ>) {
+            execute_move_j(gh, ch);
+          } else {
+            execute_cartesian_move<ActionT>(gh, ch);
+          }
+        }).detach();
+      },
+      rcl_action_server_get_default_options(), cb_group_);
+  action_servers_.push_back(server);
 }
 
 bool HumanoidMotionControlNode::stamp_acceptable_locked(
@@ -538,6 +525,7 @@ bool HumanoidMotionControlNode::stamp_acceptable_locked(
 }
 
 void HumanoidMotionControlNode::reset_integrator_locked(const std::string& reason) {
+  pending_moves_.clear();
   servo_p_targets_.clear();
   servo_j_targets_.clear();
   for (auto& [grp, task] : active_moves_) {
@@ -583,12 +571,17 @@ void HumanoidMotionControlNode::on_joint_state(
   try {
     kinematics_->update_named_joints(model_names, model_positions);
     current_q_ = kinematics_->copy_q();
+    const double now = monotonic_seconds();
+    if (have_feedback_ && now - last_feedback_mono_s_ > feedback_max_age_s_) {
+      // The first feedback after a stall may run before the timeout tick.
+      reset_integrator_locked("joint feedback interrupted");
+    }
     if (!have_feedback_) {
       command_q_ = current_q_;
       previous_velocity_.setZero();
       have_feedback_ = true;
     }
-    last_feedback_mono_s_ = monotonic_seconds();
+    last_feedback_mono_s_ = now;
   } catch (const std::exception& exc) {
     RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
                          "Ignoring joint feedback update: %s", exc.what());
@@ -652,7 +645,7 @@ void HumanoidMotionControlNode::on_servo_p(
 
   std::lock_guard<std::mutex> lk(state_mu_);
   const double now_mono = monotonic_seconds();
-  if (!ownership_.channel_permitted(ch.is_vr_channel(), now_mono) ||
+  if (!channel_ready_locked(ch, now_mono) ||
       !stamp_acceptable_locked(msg->header.stamp)) {
     return;
   }
@@ -695,7 +688,7 @@ void HumanoidMotionControlNode::on_servo_j(
   }
   std::lock_guard<std::mutex> lk(state_mu_);
   const double now_mono = monotonic_seconds();
-  if (!ownership_.channel_permitted(ch.is_vr_channel(), now_mono) ||
+  if (!channel_ready_locked(ch, now_mono) ||
       !stamp_acceptable_locked(msg->header.stamp)) {
     return;
   }
@@ -743,7 +736,8 @@ void HumanoidMotionControlNode::on_tick() {
 
   // 2. Check feedback freshness.
   if (now_mono - last_feedback_mono_s_ > feedback_max_age_s_) {
-    previous_velocity_.setZero();
+    reset_integrator_locked("joint feedback expired");
+    have_feedback_ = false;
     return;
   }
 
@@ -980,6 +974,15 @@ void HumanoidMotionControlNode::on_tick() {
     }
   }
 
+  // IK and collision checks can straddle lease expiry while the callback lock
+  // blocks renewals. Discard the computed tick instead of replaying it later.
+  const double publish_mono = monotonic_seconds();
+  if (publish_mono - last_feedback_mono_s_ > feedback_max_age_s_ ||
+      (any_motion_output && !ownership_.output_authorized(false, publish_mono)) ||
+      (any_vr_output && !ownership_.output_authorized(true, publish_mono))) {
+    reset_integrator_locked("feedback or permit expired during control tick");
+    return;
+  }
   command_q_ = proposed_q;
   previous_velocity_ = proposed_vel;
   publish_command_locked(stamp, any_motion_output, any_vr_output, commanded_cols);
@@ -1149,7 +1152,8 @@ void HumanoidMotionControlNode::execute_move_j(
 
   std::shared_ptr<ActiveMoveTask> task;
   {
-    std::lock_guard<std::mutex> lk(state_mu_);
+    std::unique_lock<std::mutex> lk(state_mu_);
+    if (!claim_move_locked(lk, ch, group, *goal_handle)) return;
     auto git = group_indices_.find(group);
     if (git == group_indices_.end() || git->second.empty()) {
       result->status.code = humanoid_motion_interfaces::msg::Status::INVALID_REQUEST;
@@ -1214,7 +1218,7 @@ void HumanoidMotionControlNode::execute_move_j(
         goal->options.timeout_sec > 0.0 ? goal->options.timeout_sec : default_move_timeout_s_;
 
     task = std::make_shared<ActiveMoveTask>();
-    task->id = next_move_id_++;
+    task->id = goal_handle->get_goal_id();
     task->group = group;
     task->kind = "move_j";
     task->priority = ch.priority;
@@ -1290,7 +1294,8 @@ void HumanoidMotionControlNode::execute_cartesian_move(
 
   std::shared_ptr<ActiveMoveTask> task;
   {
-    std::lock_guard<std::mutex> lk(state_mu_);
+    std::unique_lock<std::mutex> lk(state_mu_);
+    if (!claim_move_locked(lk, ch, group, *goal_handle)) return;
     auto git = group_indices_.find(group);
     if (git == group_indices_.end() || git->second.empty()) {
       result->status.code = humanoid_motion_interfaces::msg::Status::INVALID_REQUEST;
@@ -1314,7 +1319,7 @@ void HumanoidMotionControlNode::execute_cartesian_move(
           goal->options.timeout_sec > 0.0 ? goal->options.timeout_sec : default_move_timeout_s_;
 
       task = std::make_shared<ActiveMoveTask>();
-      task->id = next_move_id_++;
+      task->id = goal_handle->get_goal_id();
       task->group = group;
       task->kind = ch.kind;
       task->priority = ch.priority;

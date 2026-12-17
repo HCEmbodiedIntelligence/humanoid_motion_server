@@ -173,6 +173,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_ik_and_collision
     test/test_ik_and_collision.cpp
+    test/test_permit_lease.cpp
   )
   target_include_directories(test_ik_and_collision PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include

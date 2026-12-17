@@ -1,4 +1,5 @@
 #include "humanoid_motion_server/v23_solver_node.hpp"
+#include "humanoid_motion_server/permit_lease.hpp"
 #include "humanoid_motion_server/pinocchio_ik_core.hpp"
 #include "humanoid_motion_server/rt_thread_utils.hpp"
 
@@ -393,7 +394,7 @@ class ControllerV23Node : public rclcpp::Node {
       return false;
     }
     const double now = monotonic_seconds();
-    return (now - iv_permit_time_ <= 1.0) &&
+    return hc::motion::output_permit_fresh(now, iv_permit_time_) &&
            (now - iv_feedback_time_ <= 0.25) &&
            (now - iv_target_time_ <= 0.2);
   }
@@ -719,8 +720,17 @@ class ControllerV23Node : public rclcpp::Node {
     const bool changed =
         (!iv_token_.has_value() || *token_opt != *iv_token_ ||
          phase != iv_phase_);
+    const double received = monotonic_seconds();
+    // A renewal may overtake the heartbeat timer after a scheduling stall.
+    // Never let such a renewal revive a target from the expired grant.
+    if (!changed && phase == "grant" &&
+        !hc::motion::output_permit_fresh(received, iv_permit_time_)) {
+      publish_heartbeat();
+      return;
+    }
+    const int64_t delay_ns = this->get_clock()->now().nanoseconds() - stamp;
     iv_permit_stamp_ = stamp;
-    iv_permit_time_ = monotonic_seconds();
+    iv_permit_time_ = received - std::max<int64_t>(0, delay_ns) / 1e9;
     if (changed) {
       iv_token_ = *token_opt;
       iv_phase_ = phase;
@@ -776,7 +786,7 @@ class ControllerV23Node : public rclcpp::Node {
         !iv_token_.has_value() || iv_token_->source != "vr" ||
         key != iv_token_->key() || frame != "home" ||
         stamp <= std::max(iv_cutoff_, iv_target_stamp_) ||
-        !stamp_fresh(stamp) || (monotonic_seconds() - iv_permit_time_ > 0.3) ||
+        !stamp_fresh(stamp) || !hc::motion::output_permit_fresh(monotonic_seconds(), iv_permit_time_) ||
         !validate_joint_message_fields(msg)) {
       return;
     }
@@ -803,7 +813,7 @@ class ControllerV23Node : public rclcpp::Node {
         !iv_token_.has_value() || iv_token_->source != "vr" ||
         key != iv_token_->key() || !frame.empty() || iv_homing_ ||
         stamp <= std::max(iv_cutoff_, prev_stamp) || !stamp_fresh(stamp) ||
-        (monotonic_seconds() - iv_permit_time_ > 0.3) || msg.name.empty() ||
+        !hc::motion::output_permit_fresh(monotonic_seconds(), iv_permit_time_) || msg.name.empty() ||
         msg.name.size() != msg.position.size()) {
       return;
     }
@@ -828,7 +838,7 @@ class ControllerV23Node : public rclcpp::Node {
         !iv_token_.has_value() || iv_token_->source != "vr" ||
         key != iv_token_->key() || frame != "generic_task_bases" ||
         stamp <= std::max(iv_cutoff_, iv_target_stamp_) ||
-        !stamp_fresh(stamp) || (monotonic_seconds() - iv_permit_time_ > 0.3)) {
+        !stamp_fresh(stamp) || !hc::motion::output_permit_fresh(monotonic_seconds(), iv_permit_time_)) {
       return;
     }
     if (on_ee_target(msg, true)) {
@@ -849,7 +859,7 @@ class ControllerV23Node : public rclcpp::Node {
     }
   }
 
-  void publish_owned(const sensor_msgs::msg::JointState& msg) {
+  bool publish_owned(const sensor_msgs::msg::JointState& msg) {
     sensor_msgs::msg::JointState target;
     target.header.stamp = msg.header.stamp;
     target.header.frame_id = iv_token_->key() + "#";
@@ -865,14 +875,19 @@ class ControllerV23Node : public rclcpp::Node {
                                iv_auxiliary_->position.end());
       }
     }
+    if (!intervention_authorized()) return false;  // IK may span the lease boundary.
     owned_output_pub_->publish(target);
+    return true;
   }
 
   void publish_heartbeat() {
     if (!intervention_enabled_) return;
     if (iv_active_ && iv_phase_ == "grant" &&
-        (monotonic_seconds() - iv_permit_time_ > 0.3)) {
+        !hc::motion::output_permit_fresh(monotonic_seconds(), iv_permit_time_)) {
       iv_error_ = "v23 control permit expired";
+      iv_target_time_ = -std::numeric_limits<double>::infinity();
+      iv_home_command_.reset();
+      iv_auxiliary_.reset();
     }
     std::ostringstream oss;
     oss << "{\"participant\":\"solver\",\"instance\":\""
@@ -1251,7 +1266,7 @@ class ControllerV23Node : public rclcpp::Node {
       return;
     }
     if (owned && iv_homing_) {
-      if (iv_home_command_.has_value()) {
+      if (iv_home_command_.has_value() && intervention_authorized()) {
         owned_output_pub_->publish(*iv_home_command_);
         iv_home_command_.reset();
       }
@@ -1305,7 +1320,7 @@ class ControllerV23Node : public rclcpp::Node {
     }
 
     if (owned) {
-      publish_owned(message);
+      if (!publish_owned(message)) return;
       if (record_joint_pub_->get_subscription_count() > 0) {
         sensor_msgs::msg::JointState rec;
         rec.header.stamp = message.header.stamp;

@@ -1,5 +1,7 @@
 #include "humanoid_motion_server/ownership_wire.hpp"
+#include "humanoid_motion_server/permit_lease.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <iomanip>
 #include <random>
@@ -98,10 +100,10 @@ std::optional<OwnershipToken> parse_ownership_token(const std::string& key) {
   return token;
 }
 
-OwnershipWire::OwnershipWire(std::string participant, double permit_timeout_sec, bool standalone)
+OwnershipWire::OwnershipWire(std::string participant, double peer_timeout_sec, bool standalone)
     : participant_(std::move(participant)),
       instance_id_(participant_ + "-" + generate_uuid_hex()),
-      permit_timeout_sec_(permit_timeout_sec),
+      peer_timeout_sec_(peer_timeout_sec),
       standalone_(standalone) {}
 
 PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
@@ -110,12 +112,16 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
                                             double now_mono_sec,
                                             bool feedback_fresh) {
   PermitUpdateResult res;
-  if (frame_id.empty()) {
+  if (frame_id.empty() || !std::isfinite(now_mono_sec) || now_ros_ns <= 0 ||
+      stamp_ns <= last_permit_stamp_ns_) {
     return res;
   }
-  const double age_s = static_cast<double>(now_ros_ns - stamp_ns) * 1e-9;
-  if (stamp_ns > 0 && now_ros_ns > 0 &&
-      (age_s < -0.1 || age_s > 0.5 || stamp_ns < last_permit_stamp_ns_)) return res;
+  const double age_s = static_cast<double>(now_ros_ns - stamp_ns) / 1e9;
+  if (age_s < -0.1 || age_s > kOutputPermitSeconds) return res;
+  // A delayed permit consumes part of its output budget. Future stamps never
+  // add time. Keep the receive timestamp separate for controller fencing.
+  const bool expired = !has_fresh_permit(now_mono_sec);
+  const double issued = now_mono_sec - std::max(0.0, age_s);
 
   if (frame_id.rfind("hc1:", 0) == 0) {
     const auto parts = split_char(frame_id, '#');
@@ -127,8 +133,7 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
     const bool was_bound = token_ && !token_->controller_instance.empty();
     if (!bound && (!standalone_ || was_bound)) return res;
     if (bound) {
-      if (parts[2] != instance_id_ || stamp_ns <= last_permit_stamp_ns_ ||
-          stamp_ns <= 0 || age_s < -0.05 || age_s > 0.3) return res;
+      if (parts[2] != instance_id_ || age_s < -0.05) return res;
       const bool same = was_bound && *parsed == *token_;
       if (phase == "grant") {
         // A grant acknowledges exactly the preceding revoke, including the
@@ -139,7 +144,8 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
           if (phase != phase_) return res;
         } else if (parsed->controller_instance == token_->controller_instance) {
           if (parsed->epoch <= token_->epoch) return res;
-        } else if (phase != "revoke" || (dagger_active_ && has_fresh_permit(now_mono_sec))) {
+        } else if (phase != "revoke" ||
+                   (dagger_active_ && !(now_mono_sec - last_permit_mono_sec_ > peer_timeout_sec_))) {
           // On controller restart, wait for the old lease to end. A new
           // controller must establish its own epoch through a revoke.
           return res;
@@ -148,11 +154,15 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
       if (phase == "off" && !parsed->source.empty()) return res;
     }
     const bool ready = phase == "grant" && feedback_fresh;
-    const bool changed = !token_ || *token_ != *parsed || phase_ != phase || ready != grant_ready_;
+    // A repeated grant can arrive after expiry but before the next heartbeat.
+    // Reset the receiver in that gap even when the token did not change.
+    const bool changed = !token_ || *token_ != *parsed || phase_ != phase ||
+                         ready != grant_ready_ || (ready && expired);
     grant_ready_ = ready;
     res.accepted = true;
     last_permit_stamp_ns_ = stamp_ns;
     last_permit_mono_sec_ = now_mono_sec;
+    permit_issued_mono_sec_ = issued;
     last_permit_raw_ = frame_id;
     dagger_active_ = phase != "off";
     active_source_ = dagger_active_ ? parsed->source : "motion";
@@ -160,7 +170,7 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
     token_ = (bound || dagger_active_) ? parsed : std::nullopt;
     phase_ = token_ ? phase : "";
     if (changed) {
-      cutoff_ns_ = stamp_ns > 0 ? stamp_ns : now_ros_ns;
+      cutoff_ns_ = stamp_ns;
       res.should_reset = true;
     }
     // Re-ack a bound permit even if the first ACK was lost.
@@ -189,17 +199,19 @@ PermitUpdateResult OwnershipWire::on_permit(const std::string& frame_id,
   res.accepted = true;
   last_permit_stamp_ns_ = stamp_ns;
   last_permit_mono_sec_ = now_mono_sec;
-  if (frame_id != last_permit_raw_) {
+  permit_issued_mono_sec_ = issued;
+  if (expired || frame_id != last_permit_raw_) {
     last_permit_raw_ = frame_id;
     active_source_ = src;
-    cutoff_ns_ = stamp_ns > 0 ? stamp_ns : now_ros_ns;
+    cutoff_ns_ = stamp_ns;
     res.should_reset = true;
   }
   return res;
 }
 
 bool OwnershipWire::has_fresh_permit(double now_mono_sec) const {
-  return (now_mono_sec - last_permit_mono_sec_) <= permit_timeout_sec_;
+  return now_mono_sec >= last_permit_mono_sec_ &&
+         output_permit_fresh(now_mono_sec, permit_issued_mono_sec_, peer_timeout_sec_);
 }
 
 bool OwnershipWire::channel_permitted(bool is_vr_channel,

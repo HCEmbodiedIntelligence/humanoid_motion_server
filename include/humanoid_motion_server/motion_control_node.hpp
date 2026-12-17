@@ -3,6 +3,7 @@
 #include "humanoid_motion_server/channel_config.hpp"
 #include "humanoid_motion_server/collision_guard_core.hpp"
 #include "humanoid_motion_server/ownership_wire.hpp"
+#include "humanoid_motion_server/pending_move_goals.hpp"
 #include "humanoid_motion_server/pinocchio_ik_core.hpp"
 #include "humanoid_motion_server/trajectory.hpp"
 
@@ -58,7 +59,7 @@ class HumanoidMotionControlNode : public rclcpp::Node {
   };
 
   struct ActiveMoveTask {
-    uint64_t id = 0;
+    rclcpp_action::GoalUUID id{};
     std::string group;
     std::string kind;  // move_j, move_p, move_l
     int priority = 0;
@@ -87,6 +88,12 @@ class HumanoidMotionControlNode : public rclcpp::Node {
   };
 
   void setup_channel(const ChannelConfig& ch);
+  template <typename ActionT>
+  void setup_move_action(const ChannelConfig& ch);
+  bool channel_ready_locked(const ChannelConfig& ch, double now) const;
+  template <typename ActionT>
+  bool claim_move_locked(std::unique_lock<std::mutex>& lock, const ChannelConfig& ch,
+                         const std::string& group, rclcpp_action::ServerGoalHandle<ActionT>& goal);
   void on_joint_state(const sensor_msgs::msg::JointState::SharedPtr msg);
   void on_permit(const std_msgs::msg::Header::SharedPtr msg);
   void on_servo_p(const geometry_msgs::msg::PoseStamped::SharedPtr msg,
@@ -182,7 +189,7 @@ class HumanoidMotionControlNode : public rclcpp::Node {
   std::unordered_map<std::string, ServoPTarget> servo_p_targets_;
   std::unordered_map<std::string, ServoJTarget> servo_j_targets_;
   std::unordered_map<std::string, std::shared_ptr<ActiveMoveTask>> active_moves_;
-  uint64_t next_move_id_ = 1;
+  PendingMoveGoals<rclcpp_action::GoalUUID> pending_moves_;
 
   // ROS pubs / subs / actions / timers
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr command_pub_;

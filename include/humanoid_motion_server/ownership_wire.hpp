@@ -46,7 +46,7 @@ struct PermitUpdateResult {
 class OwnershipWire {
  public:
   explicit OwnershipWire(std::string participant = "motion",
-                         double permit_timeout_sec = 1.0,
+                         double peer_timeout_sec = 1.0,
                          bool standalone = true);
 
   const std::string& participant() const { return participant_; }
@@ -80,7 +80,7 @@ class OwnershipWire {
  private:
   std::string participant_;
   std::string instance_id_;
-  double permit_timeout_sec_ = 1.0;
+  double peer_timeout_sec_ = 1.0;
 
   bool standalone_;
   bool dagger_active_ = false;
@@ -92,6 +92,7 @@ class OwnershipWire {
   int64_t last_permit_stamp_ns_ = 0;
   int64_t cutoff_ns_ = 0;
   double last_permit_mono_sec_ = -1e9;
+  double permit_issued_mono_sec_ = -1e9;
 };
 
 }  // namespace hc::motion
