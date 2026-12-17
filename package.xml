@@ -16,6 +16,7 @@
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
   <depend>tf2_msgs</depend>
   <depend>humanoid_motion_interfaces</depend>
   <depend>pinocchio</depend>

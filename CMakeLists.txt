@@ -21,6 +21,7 @@ find_package(rclcpp_action REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(humanoid_motion_interfaces REQUIRED)
 
@@ -32,18 +33,22 @@ pkg_check_modules(BULLET REQUIRED bullet-float64)
 find_package(urdfdom REQUIRED)
 find_package(urdfdom_headers REQUIRED)
 
-# 1. Core C++17 Pinocchio + Eigen differential IK library (reused from main v23_ik_core)
+# 1. Core C++17 Pinocchio + Eigen differential IK & URDF kinematics library
 add_library(hc_pinocchio_ik STATIC
   src/pinocchio_ik_core.cpp
+  src/pinocchio_kinematics_model.cpp
 )
 target_include_directories(hc_pinocchio_ik PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
   ${EIGEN3_INCLUDE_DIR}
+  ${urdfdom_INCLUDE_DIRS}
+  ${urdfdom_headers_INCLUDE_DIRS}
 )
 target_link_libraries(hc_pinocchio_ik PUBLIC
   pinocchio::pinocchio_default
   pinocchio::pinocchio_parsers
+  ${urdfdom_LIBRARIES}
   yaml-cpp
 )
 target_compile_options(hc_pinocchio_ik PRIVATE -O3 -Wall -Wextra)
@@ -113,8 +118,27 @@ target_link_libraries(humanoid_motion_control_node PRIVATE
 )
 target_compile_options(humanoid_motion_control_node PRIVATE -O3 -Wall -Wextra)
 
+add_executable(hc_pinocchio_sim_node
+  src/pinocchio_sim_node.cpp
+)
+target_include_directories(hc_pinocchio_sim_node PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${EIGEN3_INCLUDE_DIR}
+)
+target_link_libraries(hc_pinocchio_sim_node PRIVATE
+  hc_pinocchio_ik
+  yaml-cpp
+  rclcpp::rclcpp
+  ${sensor_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  ${std_msgs_TARGETS}
+  ${std_srvs_TARGETS}
+)
+target_compile_options(hc_pinocchio_sim_node PRIVATE -O3 -Wall -Wextra)
+
 install(TARGETS
   humanoid_motion_control_node
+  hc_pinocchio_sim_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
