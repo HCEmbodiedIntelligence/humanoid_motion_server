@@ -1426,21 +1426,51 @@ class ControllerV23Node : public rclcpp::Node {
     if (py_homing_) {
       if (!py_collision_blocked_ && (now_mono - py_state_mono_ <= 0.25) &&
           !py_aux_targets_.empty()) {
-        latched_arm_right_.clear();
+        std::unordered_map<std::string, double> home_cmd = py_aux_targets_;
+
+        bool right_in_home = !peer.right_arm_joints.empty();
         for (const auto& jn : peer.right_arm_joints) {
           const auto it = py_aux_targets_.find(jn);
-          if (it != py_aux_targets_.end() && std::isfinite(it->second)) {
-            latched_arm_right_.emplace(jn, it->second);
+          if (it == py_aux_targets_.end() || !std::isfinite(it->second)) {
+            right_in_home = false;
+            break;
           }
         }
-        latched_arm_left_.clear();
+        if (right_in_home) {
+          latched_arm_right_.clear();
+          for (const auto& jn : peer.right_arm_joints) {
+            latched_arm_right_.emplace(jn, py_aux_targets_.at(jn));
+          }
+        } else {
+          const auto& held_r = latched_arm_hold("right", peer.right_arm_joints);
+          if (held_r.size() != peer.right_arm_joints.size()) return;
+          for (const auto& [jn, val] : held_r) {
+            home_cmd[jn] = val;
+          }
+        }
+
+        bool left_in_home = !peer.left_arm_joints.empty();
         for (const auto& jn : peer.left_arm_joints) {
           const auto it = py_aux_targets_.find(jn);
-          if (it != py_aux_targets_.end() && std::isfinite(it->second)) {
-            latched_arm_left_.emplace(jn, it->second);
+          if (it == py_aux_targets_.end() || !std::isfinite(it->second)) {
+            left_in_home = false;
+            break;
           }
         }
-        publish_full_body_vr_command(py_aux_targets_, "home");
+        if (left_in_home) {
+          latched_arm_left_.clear();
+          for (const auto& jn : peer.left_arm_joints) {
+            latched_arm_left_.emplace(jn, py_aux_targets_.at(jn));
+          }
+        } else {
+          const auto& held_l = latched_arm_hold("left", peer.left_arm_joints);
+          if (held_l.size() != peer.left_arm_joints.size()) return;
+          for (const auto& [jn, val] : held_l) {
+            home_cmd[jn] = val;
+          }
+        }
+
+        publish_full_body_vr_command(home_cmd, "home");
       }
       return;
     }
