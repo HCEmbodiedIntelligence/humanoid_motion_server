@@ -993,6 +993,7 @@ class ControllerV23Node : public rclcpp::Node {
     latched_arm_right_.clear();
     latched_arm_left_.clear();
     release_latched_aux_holds_.clear();
+    last_published_full_body_.clear();
     last_vr_pub_mono_ns_ = 0;
   }
 
@@ -1108,6 +1109,35 @@ class ControllerV23Node : public rclcpp::Node {
     return slot;
   }
 
+  // Smoothly converge from the previous published action command to the latched
+  // measured hold pose on clutch release so /action/joint_states has no >0.15 rad
+  // single-step discontinuity while still monotonically decelerating straight to OBS.
+  std::unordered_map<std::string, double> ramped_arm_hold(
+      const std::string& side, const std::vector<std::string>& joint_names) {
+    static constexpr double kMaxHoldTransitionStepRad = 0.08;
+    const auto& target = latched_arm_hold(side, joint_names);
+    std::unordered_map<std::string, double> out;
+    out.reserve(target.size());
+    for (const auto& [jn, target_val] : target) {
+      const auto prev_it = last_published_full_body_.find(jn);
+      if (prev_it == last_published_full_body_.end() ||
+          !std::isfinite(prev_it->second)) {
+        out.emplace(jn, target_val);
+        continue;
+      }
+      const double diff = target_val - prev_it->second;
+      if (std::abs(diff) <= kMaxHoldTransitionStepRad) {
+        out.emplace(jn, target_val);
+      } else {
+        out.emplace(
+            jn, prev_it->second +
+                    std::clamp(diff, -kMaxHoldTransitionStepRad,
+                               kMaxHoldTransitionStepRad));
+      }
+    }
+    return out;
+  }
+
   int64_t next_monotonic_ros_stamp_ns() {
     int64_t now_ns = this->get_clock()->now().nanoseconds();
     if (now_ns <= last_vr_pub_stamp_ns_) {
@@ -1159,6 +1189,9 @@ class ControllerV23Node : public rclcpp::Node {
     }
 
     release_latched_aux_holds_ = std::move(next_aux_holds);
+    for (std::size_t i = 0; i < out.name.size(); ++i) {
+      last_published_full_body_[out.name[i]] = out.position[i];
+    }
     const int64_t pub_mono_ns = hc::rt::monotonic_time_ns();
     vr_command_pub_->publish(out);
     if (last_vr_pub_mono_ns_ > 0 && pub_mono_ns > last_vr_pub_mono_ns_) {
@@ -1500,7 +1533,7 @@ class ControllerV23Node : public rclcpp::Node {
         }
         latched_arm_right_.clear();
       } else {
-        const auto& held = latched_arm_hold("right", peer.right_arm_joints);
+        const auto held = ramped_arm_hold("right", peer.right_arm_joints);
         if (held.size() != peer.right_arm_joints.size()) return;
         merged.insert(held.begin(), held.end());
       }
@@ -1513,7 +1546,7 @@ class ControllerV23Node : public rclcpp::Node {
         }
         latched_arm_left_.clear();
       } else {
-        const auto& held = latched_arm_hold("left", peer.left_arm_joints);
+        const auto held = ramped_arm_hold("left", peer.left_arm_joints);
         if (held.size() != peer.left_arm_joints.size()) return;
         merged.insert(held.begin(), held.end());
       }
@@ -1527,8 +1560,8 @@ class ControllerV23Node : public rclcpp::Node {
       if (!hold_sample_fresh && !body_fresh) {
         return;
       }
-      const auto& held_r = latched_arm_hold("right", peer.right_arm_joints);
-      const auto& held_l = latched_arm_hold("left", peer.left_arm_joints);
+      const auto held_r = ramped_arm_hold("right", peer.right_arm_joints);
+      const auto held_l = ramped_arm_hold("left", peer.left_arm_joints);
       if (held_r.size() != peer.right_arm_joints.size() ||
           held_l.size() != peer.left_arm_joints.size()) {
         return;
@@ -1642,6 +1675,7 @@ class ControllerV23Node : public rclcpp::Node {
   std::unordered_map<std::string, double> latched_arm_right_;
   std::unordered_map<std::string, double> latched_arm_left_;
   std::unordered_map<std::string, double> release_latched_aux_holds_;
+  std::unordered_map<std::string, double> last_published_full_body_;
   std::unordered_map<std::string, HandTargetState> hand_targets_;
   std::unordered_map<std::string, int64_t> last_hand_pub_stamp_ns_;
   int64_t last_vr_pub_stamp_ns_ = 0;
