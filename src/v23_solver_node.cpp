@@ -1,4 +1,5 @@
 #include "humanoid_motion_server/v23_solver_node.hpp"
+#include "humanoid_motion_server/v23_feedback.hpp"
 #include "humanoid_motion_server/permit_lease.hpp"
 #include "humanoid_motion_server/pinocchio_ik_core.hpp"
 #include "humanoid_motion_server/rt_thread_utils.hpp"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -262,12 +264,6 @@ class ControllerV23Node : public rclcpp::Node {
       }
     }
 
-    joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
-        ros_cfg.sub_joint_state, latest_reliable_qos,
-        [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
-          on_joint_state(*msg);
-        });
-
     if (!ros_cfg.sub_reset.empty()) {
       reset_sub_ = this->create_subscription<std_msgs::msg::Bool>(
           ros_cfg.sub_reset, feedback_reliable_qos,
@@ -344,6 +340,19 @@ class ControllerV23Node : public rclcpp::Node {
 
     init_cpp_full_body_pipeline(peer, latest_reliable_qos, feedback_reliable_qos);
 
+    const char* mode = std::getenv("HC_V23_JOINT_FEEDBACK_QOS");
+    feedback_best_effort_ = hc::v23::best_effort_feedback(
+        cpp_full_body_enabled_, mode ? trim_lower(mode) : "");
+    auto joint_qos = latest_reliable_qos;
+    if (feedback_best_effort_) joint_qos.best_effort();
+    joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
+        ros_cfg.sub_joint_state, joint_qos,
+        [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
+          on_joint_state(*msg);
+        });
+    RCLCPP_INFO(get_logger(), "V23 joint feedback qos=%s depth=1",
+                feedback_best_effort_ ? "best_effort" : "reliable");
+
     rt_metrics_pub_ = this->create_publisher<std_msgs::msg::String>(
         "/status/solver/rt_metrics", source_qos);
     rt_metrics_reset_sub_ = this->create_subscription<std_msgs::msg::Bool>(
@@ -352,6 +361,8 @@ class ControllerV23Node : public rclcpp::Node {
           if (msg->data) {
             tick_timing_.reset();
             feedback_timing_.reset();
+            feedback_window_ = {};
+            feedback_report_ticks_ = 0;
             max_vr_pub_gap_ms_ = 0.0;
             vr_gap_over_50ms_ = 0;
             last_vr_pub_mono_ns_ = 0;
@@ -422,6 +433,7 @@ class ControllerV23Node : public rclcpp::Node {
     clutch_event_ns_ = std::max(clutch_event_ns_, reset_cutoff_ns_);
     source_target_pending_ = true;
     controller_->targets().clear();
+    full_feedback_.reset();
     clear_full_body_holds();
   }
 
@@ -493,6 +505,7 @@ class ControllerV23Node : public rclcpp::Node {
     ++feedback_received_total_;
     const int64_t now_ns = this->get_clock()->now().nanoseconds();
     const int64_t stamp_ns = stamp_to_ns(msg.header.stamp);
+    feedback_window_.observe(t0_wall, now_ns - stamp_ns);
     last_feedback_receive_ns_ = now_ns;
     last_feedback_source_ns_ = stamp_ns;
 
@@ -512,14 +525,8 @@ class ControllerV23Node : public rclcpp::Node {
       if (duplicate) {
         reason = "duplicate_names";
       } else {
-        bool complete = true;
-        for (const auto& req : free_joint_set_) {
-          if (seen.count(req) == 0) {
-            complete = false;
-            break;
-          }
-        }
-        if (!complete) {
+        if (!hc::v23::feedback_axes_valid(seen, free_joint_set_, full_action_joint_set_,
+                                          feedback_best_effort_)) {
           reason = "incomplete_joints";
         } else if (nonfinite) {
           reason = "nonfinite_position";
@@ -528,6 +535,9 @@ class ControllerV23Node : public rclcpp::Node {
           reason = "stale_or_future_feedback";
         } else if (resetting && stamp_ns <= reset_cutoff_ns_) {
           reason = "before_reset_cutoff";
+        } else if (cpp_full_body_enabled_ &&
+                   full_feedback_.out_of_order(stamp_ns, now_ns, feedback_best_effort_)) {
+          reason = "out_of_order_source";
         } else if (clutch_reset_pending_ &&
                    stamp_ns <= clutch_feedback_cutoff_ns_) {
           reason = "before_clutch_cutoff";
@@ -536,6 +546,7 @@ class ControllerV23Node : public rclcpp::Node {
     }
 
     if (!reason.empty()) {
+      ++feedback_window_.rejected;
       ++feedback_rejections_[reason];
       const double now = monotonic_seconds();
       if (now - last_feedback_rejection_log_ >= 2.0) {
@@ -557,7 +568,8 @@ class ControllerV23Node : public rclcpp::Node {
     try {
       controller_->update_joint_state(msg.name, msg.position);
       if (cpp_full_body_enabled_) {
-        update_full_body_feedback(msg, stamp_ns);
+        full_feedback_.update(msg.name, msg.position, full_action_joint_set_, stamp_ns,
+                              monotonic_seconds());
       }
       if (resetting) {
         controller_->reset_to_feedback();
@@ -930,7 +942,7 @@ class ControllerV23Node : public rclcpp::Node {
     for (const auto& name : peer.arm_joint_names) {
       arm_joint_set_.insert(name);
     }
-    latest_measured_joints_.reserve(peer.full_action_joints.size() + 8);
+    full_feedback_.joints.reserve(peer.full_action_joints.size() + 8);
 
     auto state_qos =
         rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
@@ -999,27 +1011,6 @@ class ControllerV23Node : public rclcpp::Node {
 
   void clear_hand_targets() {
     hand_targets_.clear();
-  }
-
-  void update_full_body_feedback(const sensor_msgs::msg::JointState& msg,
-                                 int64_t stamp_ns) {
-    bool all_present = true;
-    for (std::size_t i = 0; i < msg.name.size(); ++i) {
-      if (std::isfinite(msg.position[i])) {
-        latest_measured_joints_[msg.name[i]] = msg.position[i];
-      }
-    }
-    for (const auto& req : full_action_joint_set_) {
-      if (latest_measured_joints_.find(req) == latest_measured_joints_.end()) {
-        all_present = false;
-        break;
-      }
-    }
-    if (all_present) {
-      has_complete_full_feedback_ = true;
-      latest_measured_source_ns_ = stamp_ns;
-      latest_measured_mono_sec_ = monotonic_seconds();
-    }
   }
 
   void on_low_rate_state(const sensor_msgs::msg::JointState& msg) {
@@ -1100,8 +1091,8 @@ class ControllerV23Node : public rclcpp::Node {
     if (!ready) {
       slot.clear();
       for (const auto& jn : joint_names) {
-        const auto it = latest_measured_joints_.find(jn);
-        if (it != latest_measured_joints_.end()) {
+        const auto it = full_feedback_.joints.find(jn);
+        if (it != full_feedback_.joints.end()) {
           slot.emplace(jn, it->second);
         }
       }
@@ -1178,8 +1169,8 @@ class ControllerV23Node : public rclcpp::Node {
         next_aux_holds.emplace(jn, hold_it->second);
         continue;
       }
-      const auto obs_it = latest_measured_joints_.find(jn);
-      if (obs_it != latest_measured_joints_.end() &&
+      const auto obs_it = full_feedback_.joints.find(jn);
+      if (obs_it != full_feedback_.joints.end() &&
           std::isfinite(obs_it->second)) {
         out.position.push_back(obs_it->second);
         next_aux_holds.emplace(jn, obs_it->second);
@@ -1202,6 +1193,7 @@ class ControllerV23Node : public rclcpp::Node {
     }
     last_vr_pub_mono_ns_ = pub_mono_ns;
     ++vr_published_total_;
+    ++feedback_window_.published;
   }
 
   void publish_100hz_vr_hands() {
@@ -1231,6 +1223,26 @@ class ControllerV23Node : public rclcpp::Node {
 
   void publish_rt_metrics() {
     if (!rt_metrics_pub_) return;
+    // Report from the existing 1 Hz timer, never from the 100 Hz hold loop.
+    // A carried callback timestamp preserves gaps straddling a report boundary.
+    if (cpp_full_body_enabled_) {
+      auto& w = feedback_window_;
+      const bool alert = w.hold_stale || w.not_ready || w.reset_wait || w.rejected;
+      if (++feedback_report_ticks_ >= 10 || alert) {
+        RCLCPP_INFO(
+            get_logger(),
+            "[v23-feedback] qos=%s ticks=%u callbacks=%u rejected=%u "
+            "rx_gap_max_ms=%.3f source_age_max_ms=%.3f tick_age_max_ms=%.3f "
+            "hold_stale=%u not_ready=%u reset_wait=%u published=%u "
+            "vr_gap_over_50ms=%ld",
+            feedback_best_effort_ ? "best_effort" : "reliable",
+            w.ticks, w.callbacks, w.rejected, w.max_gap_ns / 1e6,
+            w.max_age_ns / 1e6, w.max_tick_age_ns / 1e6, w.hold_stale,
+            w.not_ready, w.reset_wait, w.published, static_cast<long>(vr_gap_over_50ms_));
+        w.next_window();
+        feedback_report_ticks_ = 0;
+      }
+    }
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(3)
         << "{\"tid\":" << static_cast<int>(hc::rt::current_tid())
@@ -1431,11 +1443,17 @@ class ControllerV23Node : public rclcpp::Node {
                   static_cast<long>(reset_cutoff_ns_));
     }
 
-    const int64_t feedback_age_ns = now_ns - latest_measured_source_ns_;
-    const bool feedback_complete_and_fresh =
-        has_complete_full_feedback_ &&
-        (now_mono - latest_measured_mono_sec_ <= peer.joint_state_timeout_sec) &&
-        (feedback_age_ns >= -50000000LL) && (feedback_age_ns <= 250000000LL);
+    const int64_t feedback_age_ns = now_ns - full_feedback_.source_ns;
+    ++feedback_window_.ticks;
+    if (full_feedback_.complete) {
+      feedback_window_.max_tick_age_ns =
+          std::max(feedback_window_.max_tick_age_ns, feedback_age_ns);
+    }
+    // A cached pre-reset pose can still be younger than the hold limit.
+    // Resume only after on_joint_state accepts feedback beyond reset_cutoff_ns_.
+    const bool feedback_complete_and_fresh = hc::v23::full_feedback_ready(
+        reset_pending_, full_feedback_.complete, now_mono - full_feedback_.received_sec,
+        peer.joint_state_timeout_sec, feedback_age_ns);
 
     const bool can_retain_hold =
         teleop_enabled_ && !stop_active_ && hardware_ready_ &&
@@ -1447,8 +1465,12 @@ class ControllerV23Node : public rclcpp::Node {
       return;
     }
     if (!teleop_enabled_ || stop_active_ || !hardware_ready_ ||
-        control_source_ != "vr" || py_source_feedback_pending_ ||
-        !feedback_complete_and_fresh) {
+        control_source_ != "vr" || py_source_feedback_pending_) {
+      return;
+    }
+    if (!feedback_complete_and_fresh) {
+      if (reset_pending_) ++feedback_window_.reset_wait;
+      else ++feedback_window_.not_ready;
       return;
     }
 
@@ -1558,6 +1580,7 @@ class ControllerV23Node : public rclcpp::Node {
       const bool body_fresh =
           py_body_active_ && (now_mono - py_state_mono_ <= 0.25);
       if (!hold_sample_fresh && !body_fresh) {
+        ++feedback_window_.hold_stale;
         return;
       }
       const auto held_r = ramped_arm_hold("right", peer.right_arm_joints);
@@ -1665,13 +1688,10 @@ class ControllerV23Node : public rclcpp::Node {
   bool stop_active_ = false;
   bool hardware_ready_ = false;
   int64_t last_direct_stop_ns_ = 0;
-  bool has_complete_full_feedback_ = false;
-  int64_t latest_measured_source_ns_ = 0;
-  double latest_measured_mono_sec_ = -std::numeric_limits<double>::infinity();
+  hc::v23::FullBodyFeedback full_feedback_;
   double last_ee_target_mono_ = -std::numeric_limits<double>::infinity();
   std::unordered_set<std::string> full_action_joint_set_;
   std::unordered_set<std::string> arm_joint_set_;
-  std::unordered_map<std::string, double> latest_measured_joints_;
   std::unordered_map<std::string, double> latched_arm_right_;
   std::unordered_map<std::string, double> latched_arm_left_;
   std::unordered_map<std::string, double> release_latched_aux_holds_;
@@ -1708,6 +1728,9 @@ class ControllerV23Node : public rclcpp::Node {
 
   StageTimingStats tick_timing_;
   StageTimingStats feedback_timing_;
+  hc::v23::FeedbackWindow feedback_window_;
+  unsigned feedback_report_ticks_ = 0;
+  bool feedback_best_effort_ = false;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr rt_metrics_pub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr rt_metrics_reset_sub_;
   rclcpp::TimerBase::SharedPtr rt_metrics_timer_;
