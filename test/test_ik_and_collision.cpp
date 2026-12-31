@@ -1,4 +1,5 @@
 #include "humanoid_motion_server/channel_config.hpp"
+#include "humanoid_motion_server/mesh_vertex.hpp"
 #include "humanoid_motion_server/collision_guard_core.hpp"
 #include "humanoid_motion_server/ownership_wire.hpp"
 #include "humanoid_motion_server/pinocchio_ik_core.hpp"
@@ -11,6 +12,16 @@
 #include <vector>
 
 namespace {
+
+TEST(CollisionMeshTest, ReadsIdenticalVerticesFromBothLoaderLayouts) {
+  const double legacy[] = {1.5, -0.5, 3.0};
+  auto modern = std::make_shared<std::vector<double>>(legacy, legacy + 3);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(&hc::collision::mesh_vertex(legacy, i), &legacy[i]);
+    EXPECT_EQ(&hc::collision::mesh_vertex(modern, i), &modern->at(i));
+    EXPECT_EQ(hc::collision::mesh_vertex(legacy, i), hc::collision::mesh_vertex(modern, i));
+  }
+}
 
 std::filesystem::path pkg_root() {
   return std::filesystem::path(__FILE__).parent_path().parent_path();

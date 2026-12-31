@@ -1,4 +1,5 @@
 #include "humanoid_motion_server/collision_guard_core.hpp"
+#include "humanoid_motion_server/mesh_vertex.hpp"
 
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
@@ -213,7 +214,7 @@ std::shared_ptr<const std::vector<btVector3>> load_cached_convex_hull_vertices(
     if (bvh && bvh->num_vertices > 0 && bvh->vertices != nullptr) {
       pts.reserve(static_cast<std::size_t>(bvh->num_vertices));
       for (unsigned int i = 0; i < bvh->num_vertices; ++i) {
-        const auto& v = bvh->vertices[i];
+        const auto& v = mesh_vertex(bvh->vertices, i);
         pts.emplace_back(static_cast<btScalar>(v[0]),
                          static_cast<btScalar>(v[1]),
                          static_cast<btScalar>(v[2]));
